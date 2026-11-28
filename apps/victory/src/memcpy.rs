@@ -71,10 +71,25 @@ fn resolve(which: usize, refused: bool) -> usize {
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[cold]
 fn choose(which: usize) -> usize {
-    let mut value = [0u8; 4];
+    // Mark `1` (inline `rep movsb`/`rep stosb`) provisionally before calling
+    // Win32 APIs so any re-entrant call to `memcpy`/`memmove`/`memset` from
+    // `mimalloc` init, Wine, or `debug` codegen never recurses infinitely.
+    if CHOSEN[which]
+        .compare_exchange(
+            0,
+            1,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return CHOSEN[which].load(core::sync::atomic::Ordering::Acquire);
+    }
+    let mut value = core::mem::MaybeUninit::<[u8; 4]>::uninit();
     // SAFETY: NUL-terminated environment variable name; `value` holds 4 bytes.
-    let n = unsafe { GetEnvironmentVariableA(c"VICTORY_OWN_MEMCPY".as_ptr().cast(), value.as_mut_ptr(), 4) };
-    let refused = n == 1 && value[0] == b'0';
+    let n = unsafe { GetEnvironmentVariableA(c"VICTORY_OWN_MEMCPY".as_ptr().cast(), value.as_mut_ptr().cast(), 4) };
+    // SAFETY: `n == 1` guarantees `GetEnvironmentVariableA` wrote `value[0]`.
+    let refused = n == 1 && unsafe { *value.as_ptr().cast::<u8>() } == b'0';
     let chosen = resolve(which, refused);
     CHOSEN[which].store(chosen, core::sync::atomic::Ordering::Release);
     chosen
