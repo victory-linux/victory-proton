@@ -45,11 +45,9 @@ enum Choice {
     Deciding,
 }
 
-/// Whose `memcmp` runs: ours with `VICTORY_FAST_MEMCMP=1`, or in the phases
-/// of a `VICTORY_AB` run that has it on; otherwise the C runtime's
-/// (`ucrtbase.dll`), as without this file. Ours ended two runs in the
-/// title's code (2026-11-26, before Wine's placeholder fix); it stays off
-/// unless asked for until runs show it safe.
+/// Whose `memcmp` runs: ours by default (`VICTORY_FAST_MEMCMP=0` falls back
+/// to the C runtime's `ucrtbase.dll`), or in the phases of a `VICTORY_AB` run
+/// that has it on.
 fn chosen() -> Choice {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     // 0 not decided, 1 deciding, 2 ours, 3 Wine's, 4 + bit: as the A/B bit.
@@ -91,7 +89,7 @@ fn chosen() -> Choice {
         };
         WINE.store(at, Ordering::Release);
     }
-    let asked = std::env::var_os("VICTORY_FAST_MEMCMP").is_some_and(|v| v == "1");
+    let asked = std::env::var_os("VICTORY_FAST_MEMCMP").is_none_or(|v| v != "0");
     #[cfg(feature = "diagnostics")]
     let bit = victory_hle::ab_bit("VICTORY_FAST_MEMCMP");
     #[cfg(not(feature = "diagnostics"))]
@@ -215,15 +213,20 @@ mod tests {
         unsafe { if avx2() { compare_avx2(a.cast(), b.cast(), n) } else { compare_words(a.cast(), b.cast(), n) } }
     }
 
-    /// Without `VICTORY_FAST_MEMCMP=1` (or an A/B run naming it) the C
-    /// runtime's own runs, and gives what ours gives.
+    /// By default (unless `VICTORY_FAST_MEMCMP=0` or `VICTORY_AB`) ours runs,
+    /// and gives what the C runtime's own gives.
     #[cfg(windows)]
     #[test]
-    fn the_runtimes_own_runs_unless_asked() {
-        if std::env::var_os("VICTORY_FAST_MEMCMP").is_some() || std::env::var_os("VICTORY_AB").is_some() {
+    fn ours_runs_by_default_and_matches_runtime() {
+        if std::env::var_os("VICTORY_AB").is_some() {
             return;
         }
-        assert!(matches!(chosen(), Choice::Wine(_)));
+        let off = std::env::var_os("VICTORY_FAST_MEMCMP").is_some_and(|v| v == "0");
+        if off {
+            assert!(matches!(chosen(), Choice::Wine(_)));
+        } else {
+            assert!(matches!(chosen(), Choice::Ours));
+        }
         let a = bytes(4096, 5);
         let mut b = a.clone();
         b[1000] ^= 0x80;

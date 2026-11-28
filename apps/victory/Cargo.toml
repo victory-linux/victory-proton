@@ -26,9 +26,11 @@ clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
-
 [features]
 # AMD FidelityFX Frame Generation (`VICTORY_FIDELITYFX_FRAMEGEN=1`).
 framegen = ["victory-hle/framegen"]

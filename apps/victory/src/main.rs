@@ -17,6 +17,10 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 
 use anyhow::Result;

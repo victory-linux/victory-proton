@@ -43,6 +43,8 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Fast thread-local global allocator on Windows/Wine (MIT), bypassing ntdll heap.
+mimalloc = "0.1.52"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

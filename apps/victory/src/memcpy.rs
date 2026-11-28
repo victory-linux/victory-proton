@@ -1,6 +1,5 @@
-//! `memcpy` and `memmove` of our own, in place of the C runtime's, for every
-//! copy of bytes in this program.
-//!
+//! `memcpy`, `memmove`, and `memset` of our own, in place of the C runtime's,
+//! for every copy and fill of bytes in this program.
 //! Under Wine the C runtime's copies end in ntdll's `memcpy`, a loop of one
 //! byte at a step (`dlls/ntdll/string.c`): 8 % of the submitting thread's
 //! processor time at the clothes shop (anoyarou/VIctory-RDNA4-linux `33ca7a18`).
@@ -17,13 +16,17 @@
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 type Copy = unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, usize) -> *mut core::ffi::c_void;
+#[cfg(all(windows, target_arch = "x86_64"))]
+type Set = unsafe extern "C" fn(*mut core::ffi::c_void, i32, usize) -> *mut core::ffi::c_void;
 
 /// The functions to call: 0 not decided yet, 1 ours, else the address of the
-/// C runtime's (`memcpy` and `memmove` each).
+/// C runtime's (`memcpy`, `memmove`, and `memset` each).
 #[cfg(all(windows, target_arch = "x86_64"))]
-static CHOSEN: [core::sync::atomic::AtomicUsize; 2] =
-    [core::sync::atomic::AtomicUsize::new(0), core::sync::atomic::AtomicUsize::new(0)];
-
+static CHOSEN: [core::sync::atomic::AtomicUsize; 3] = [
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+];
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -33,15 +36,19 @@ unsafe extern "system" {
     fn GetEnvironmentVariableA(name: *const u8, buffer: *mut u8, size: u32) -> u32;
 }
 
-/// Resolves the target implementation for `which` (0 = `memcpy`, 1 = `memmove`):
-/// `1` for our `rep movsb` path under Wine unless `refused`, else the address
-/// of `vcruntime140.dll`'s export (falling back to `1` if lookup fails).
-/// Nothing here copies bytes with this program's `memcpy` (the lookups are the
-/// system's code).
+/// Resolves the target implementation for `which` (0 = `memcpy`, 1 = `memmove`,
+/// 2 = `memset`): `1` for our `rep movsb`/`rep stosb` path under Wine unless
+/// `refused`, else the address of `vcruntime140.dll`'s export (falling back
+/// to `1` if lookup fails). Nothing here copies bytes with this program's
+/// `memcpy` (the lookups are the system's code).
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[cold]
 fn resolve(which: usize, refused: bool) -> usize {
-    let name: &core::ffi::CStr = if which == 0 { c"memcpy" } else { c"memmove" };
+    let name: &core::ffi::CStr = match which {
+        0 => c"memcpy",
+        1 => c"memmove",
+        _ => c"memset",
+    };
     // SAFETY: plain module and export lookups with NUL-terminated names.
     let runtime = unsafe {
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
@@ -123,6 +130,38 @@ pub unsafe extern "C" fn memmove(dst: *mut core::ffi::c_void, src: *const core::
     unsafe { core::mem::transmute::<usize, Copy>(c)(dst, src, n) }
 }
 
+/// # Safety
+/// `dst` is writable for `n` bytes.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(dst: *mut core::ffi::c_void, c: i32, n: usize) -> *mut core::ffi::c_void {
+    let f = chosen(2);
+    if f == 1 {
+        // SAFETY: as the caller promised: `dst` is writable for `n` bytes.
+        unsafe { fill(dst, c as u8, n) };
+        return dst;
+    }
+    // SAFETY: the C runtime's `memset`, with what the caller passed.
+    unsafe { core::mem::transmute::<usize, Set>(f)(dst, c, n) }
+}
+
+/// Writes `byte` into `n` bytes at `dst`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn fill(dst: *mut core::ffi::c_void, byte: u8, n: usize) {
+    // SAFETY: the caller's promise; the direction flag is clear, as the ABI
+    // guarantees at every call.
+    unsafe {
+        core::arch::asm!(
+            "rep stosb",
+            inout("rdi") dst => _,
+            in("al") byte,
+            inout("rcx") n => _,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 /// `n` bytes from `src` to `dst`, lowest first.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[inline(always)]
@@ -165,7 +204,7 @@ unsafe fn backward(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, n
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
-    use super::{Copy, backward, chosen, forward, memcpy, memmove, resolve};
+    use super::{Copy, Set, backward, chosen, fill, forward, memcpy, memmove, memset, resolve};
 
     #[test]
     fn copies_match_a_byte_at_a_time() {
@@ -236,13 +275,41 @@ mod tests {
     }
 
     #[test]
+    fn sets_match_a_byte_at_a_time() {
+        const CANARY: u8 = 0xCC;
+        for n in [0usize, 1, 7, 15, 16, 17, 63, 64, 65, 255, 4096, 4099] {
+            for at in [0usize, 1, 3] {
+                for &val in &[0x00i32, 0x5A, 0xFF, 0x1234_00AB] {
+                    let mut dst = vec![CANARY; at + n + 8];
+                    // SAFETY: `dst[at..at + n]` is writable for `n` bytes.
+                    let ret = unsafe { memset(dst.as_mut_ptr().add(at).cast(), val, n) };
+                    assert_eq!(ret, dst.as_mut_ptr().wrapping_add(at).cast(), "memset return n={n}");
+                    assert!(dst[at..at + n].iter().all(|&b| b == val as u8), "memset n={n} at={at} val={val:#x}");
+                    assert!(
+                        dst[..at].iter().chain(&dst[at + n..]).all(|&b| b == CANARY),
+                        "memset wrote outside, n={n} at={at}"
+                    );
+                    // Exercise `fill` directly too (independent of env var).
+                    dst.fill(CANARY);
+                    // SAFETY: as above.
+                    unsafe { fill(dst.as_mut_ptr().add(at).cast(), val as u8, n) };
+                    assert!(dst[at..at + n].iter().all(|&b| b == val as u8), "fill n={n} at={at}");
+                    assert!(dst[..at].iter().chain(&dst[at + n..]).all(|&b| b == CANARY), "fill wrote outside");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn own_memcpy_env_and_crt_fallback_resolve_as_expected() {
         let refused = std::env::var_os("VICTORY_OWN_MEMCPY").is_some_and(|v| v == "0");
         assert_eq!(chosen(0), resolve(0, refused));
         assert_eq!(chosen(1), resolve(1, refused));
+        assert_eq!(chosen(2), resolve(2, refused));
         if refused {
             assert!(chosen(0) > 1, "VICTORY_OWN_MEMCPY=0 must resolve CRT memcpy");
             assert!(chosen(1) > 1, "VICTORY_OWN_MEMCPY=0 must resolve CRT memmove");
+            assert!(chosen(2) > 1, "VICTORY_OWN_MEMCPY=0 must resolve CRT memset");
         } else {
             // SAFETY: plain lookup of ntdll's Wine marker export.
             let wine = unsafe {
@@ -252,22 +319,27 @@ mod tests {
             if wine {
                 assert_eq!(chosen(0), 1, "expected own memcpy under Wine");
                 assert_eq!(chosen(1), 1, "expected own memmove under Wine");
+                assert_eq!(chosen(2), 1, "expected own memset under Wine");
             }
         }
-        // Regardless of env var, explicit refusal resolves a working vcruntime140.dll export.
+        // Regardless of env var, explicit refusal resolves working vcruntime140.dll exports.
         let crt_cpy = resolve(0, true);
         let crt_mov = resolve(1, true);
-        assert!(crt_cpy > 1 && crt_mov > 1, "expected vcruntime140.dll exports");
+        let crt_set = resolve(2, true);
+        assert!(crt_cpy > 1 && crt_mov > 1 && crt_set > 1, "expected vcruntime140.dll exports");
         let src: Vec<u8> = (0..256u32).map(|i| i as u8).collect();
         let mut dst = vec![0u8; 256];
-        // SAFETY: `crt_cpy` and `crt_mov` are resolved from `vcruntime140.dll`.
+        // SAFETY: `crt_cpy`, `crt_mov`, and `crt_set` are resolved from `vcruntime140.dll`.
         unsafe {
             let f_cpy: Copy = core::mem::transmute(crt_cpy);
             let f_mov: Copy = core::mem::transmute(crt_mov);
+            let f_set: Set = core::mem::transmute(crt_set);
             assert_eq!(f_cpy(dst.as_mut_ptr().cast(), src.as_ptr().cast(), 256), dst.as_mut_ptr().cast());
             assert_eq!(dst, src);
             assert_eq!(f_mov(dst.as_mut_ptr().add(16).cast(), dst.as_ptr().cast(), 200), dst.as_mut_ptr().add(16).cast());
             assert_eq!(&dst[16..216], &src[..200]);
+            assert_eq!(f_set(dst.as_mut_ptr().cast(), 0x5A, 64), dst.as_mut_ptr().cast());
+            assert!(dst[..64].iter().all(|&b| b == 0x5A));
         }
     }
 }
