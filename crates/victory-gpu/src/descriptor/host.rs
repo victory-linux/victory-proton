@@ -2950,37 +2950,50 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg(test)]
     pub(crate) fn release(&self, first: u32, n: u32, confirmed: bool) {
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
+        self.release_batch(std::iter::once((first, n)), confirmed);
+    }
+
+    /// [`Self::release`] of several `(first, count)` ranges under one lock
+    /// (MTrv0/VIctory-AMD-UM#1 / `anoyarou/VIctory-RDNA4-linux ad1aad3e`).
+    pub(crate) fn release_batch(&self, ranges: impl Iterator<Item = (u32, u32)>, confirmed: bool) {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            // The owner has discarded its recording. Null the shader-visible
-            // descriptor and any raw twin before retiring their resource and
-            // publishing the range to another allocator thread. Without a
-            // staging slot the driver may expose a partially written view.
-            if confirmed && !self.release_views.is_empty() && staged(false, 0).is_some() {
-                for (i, _) in slots.iter().enumerate().filter(|(_, taken)| **taken) {
-                    let index = first + i as u32;
-                    match self.release_views[at as usize + i].load(std::sync::atomic::Ordering::Relaxed) {
-                        RAW_SRV => self.null_raw_at(index),
-                        RAW_UAV => self.null_raw_uav_at(index),
-                        dim @ 2..=10 => {
-                            null_like(u32::from(dim), self.at(index));
-                            self.put(index);
-                            self.clear_twin(index);
-                            self.keep(index, None);
+        let clear = confirmed && !self.release_views.is_empty() && staged(false, 0).is_some();
+        let mut given = 0u32;
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                // The owner has discarded its recording. Null the shader-visible
+                // descriptor and any raw twin before retiring their resource and
+                // publishing the range to another allocator thread. Without a
+                // staging slot the driver may expose a partially written view.
+                if clear {
+                    for (i, _) in slots.iter().enumerate().filter(|(_, taken)| **taken) {
+                        let index = first + i as u32;
+                        match self.release_views[at as usize + i].swap(0, std::sync::atomic::Ordering::Relaxed) {
+                            RAW_SRV => self.null_raw_at(index),
+                            RAW_UAV => self.null_raw_uav_at(index),
+                            dim @ 2..=10 => {
+                                null_like(u32::from(dim), self.at(index));
+                                self.put(index);
+                                self.clear_twin(index);
+                                self.keep(index, None);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
             }
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        }
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -6823,7 +6836,10 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let writable = host.uav_buffer(1024).expect("UAV buffer");
         let mut recording = crate::draw::State::default();
         let first = recording.reserve_dynamic(&heap, 3).unwrap();
-        heap.dynamic(heap.dynamic - 3).unwrap(); // only this range can be reused
+        let remaining = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        if remaining > 0 {
+            heap.dynamic(remaining).unwrap(); // only the list's slab can be reused
+        }
         heap.raw_at(first, &buffer, 0, 1024);
         heap.raw_uav_at(first + 1, &writable, 0, 1024);
         // SAFETY: a live upload buffer.
@@ -6938,6 +6954,26 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1, false);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn dynamic_slab_allocates_contiguously_and_releases_in_one_batch() {
+        let Some(heap) = HostHeap::new(false, 4).map(std::sync::Arc::new) else {
+            return; // no host GPU
+        };
+        let initial_free = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        let mut state = crate::draw::State::default();
+        let a = state.reserve_dynamic(&heap, 10).unwrap();
+        let b = state.reserve_dynamic(&heap, 20).unwrap();
+        assert_eq!(b, a + 10, "second reservation comes from the same 128-slot slab");
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), initial_free - 128);
+        // Crossing slab boundary allocates a second slab; >128 allocates directly.
+        let c = state.reserve_dynamic(&heap, 110).unwrap();
+        assert_eq!(c, a + 128);
+        let big = state.reserve_dynamic(&heap, 200).unwrap();
+        assert_eq!(big, a + 256);
+        drop(state);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), initial_free);
     }
 }
 

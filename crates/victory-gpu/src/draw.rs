@@ -570,6 +570,9 @@ pub(crate) struct State {
     /// Dynamic reservations (original heap, first, count). A replayable list
     /// retains these until reset or drop when dynamic reclamation is enabled.
     dynamic: Vec<(std::sync::Weak<crate::descriptor::host::HostHeap>, u32, u32)>,
+    /// Rest of the last slab of dynamic slots taken for this list:
+    /// (host heap pointer identity, next slot, slots left) (`ad1aad3e`).
+    dynamic_slab: Option<(usize, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -582,6 +585,9 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// Previous BVH structure-builder pipeline recorded on this list, for
+    /// per-stage coalescing of `VICTORY_BVH_BARRIER`.
+    prev_builder_pipeline: Option<u64>,
 }
 
 impl Drop for State {
@@ -591,27 +597,61 @@ impl Drop for State {
 }
 
 impl State {
+    /// Slabs of dynamic slots a list takes at once (MTrv0/VIctory-AMD-UM#1 /
+    /// `anoyarou/VIctory-RDNA4-linux ad1aad3e`): tables cut from the list's
+    /// slab instead of each taking the heap lock.
+    const DYNAMIC_SLAB: u32 = 128;
+
     pub(crate) fn reserve_dynamic(
         &mut self,
         heap: &std::sync::Arc<crate::descriptor::host::HostHeap>,
         n: u32,
     ) -> Option<u32> {
+        let key = std::sync::Arc::as_ptr(heap) as usize;
+        if let Some((h, next, left)) = &mut self.dynamic_slab
+            && *h == key
+            && *left >= n
+        {
+            let first = *next;
+            *next += n;
+            *left -= n;
+            return Some(first);
+        }
+        if n <= Self::DYNAMIC_SLAB
+            && let Some(base) = heap.dynamic(Self::DYNAMIC_SLAB)
+        {
+            self.dynamic.push((std::sync::Arc::downgrade(heap), base, Self::DYNAMIC_SLAB));
+            self.dynamic_slab = Some((key, base + n, Self::DYNAMIC_SLAB - n));
+            return Some(base);
+        }
         let first = heap.dynamic(n)?;
         self.dynamic.push((std::sync::Arc::downgrade(heap), first, n));
         Some(first)
     }
 
     fn release_slots(&mut self) {
-        let confirmed = !self.dynamic.is_empty()
-            && crate::descriptor::host::reclaim_dynamic()
+        self.dynamic_slab = None;
+        if self.dynamic.is_empty() {
+            return;
+        }
+        let confirmed = crate::descriptor::host::reclaim_dynamic()
             && crate::host::host().is_some_and(|host| host.submitted_work_complete());
-        for (heap, first, n) in self.dynamic.drain(..) {
-            if let Some(heap) = heap.upgrade() {
-                heap.release(first, n, confirmed);
+        let items = std::mem::take(&mut self.dynamic);
+        let mut done: Vec<usize> = Vec::new();
+        for (weak, _, _) in &items {
+            let key = weak.as_ptr() as usize;
+            if done.contains(&key) {
+                continue;
+            }
+            done.push(key);
+            if let Some(heap) = weak.upgrade() {
+                heap.release_batch(
+                    items.iter().filter(|(w, _, _)| w.as_ptr() as usize == key).map(|&(_, first, n)| (first, n)),
+                    confirmed,
+                );
             }
         }
     }
-
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -759,10 +799,23 @@ fn heap_spread() -> bool {
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+/// ([`State::heap_buffers`]), densely stored per `slot % HEAP_ROUND` part
+/// (adapted from `trustno1-coder/VIctory-NVIDIA#448` with per-part spans).
+struct HeapRanges<T> {
+    /// Index into `parts[slot % HEAP_ROUND]` per slot (`u32::MAX` = empty).
+    index: Vec<u32>,
+    /// Tightly packed `(slot, (T, from, to))` for active slots in each part.
+    parts: [Vec<(u32, (T, u64, u64))>; HEAP_ROUND as usize],
+}
 
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self {
+            index: Vec::new(),
+            parts: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
 /// strides by its own key (`VICTORY_SWEEP_PER_HEAP=1`, from codec-d/cool_fox
@@ -785,31 +838,31 @@ pub(crate) struct BufferSweep {
     dirty_parts: u16,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    last_spans: usize,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
         Self {
             passes: 0,
-            ranges: HeapRanges(Vec::new()),
+            ranges: HeapRanges::default(),
             part_spans: std::array::from_fn(|_| Default::default()),
             part_views: [0; HEAP_ROUND as usize],
             dirty_parts: 0,
             unwatched: Default::default(),
+            last_spans: 0,
         }
     }
 }
-
 impl BufferSweep {
     fn clear_all(&mut self) {
-        self.ranges.0.clear();
+        self.ranges.clear();
         for spans in &mut self.part_spans {
             spans.clear();
         }
         self.part_views = [0; HEAP_ROUND as usize];
         self.dirty_parts = 0;
     }
-
     fn forget_part(&mut self, part: u32) {
         self.ranges.forget_part(part, HEAP_ROUND as u32);
         let p = part as usize;
@@ -820,8 +873,9 @@ impl BufferSweep {
 
     fn set(&mut self, slot: u32, range: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
         let p = (slot as usize) % (HEAP_ROUND as usize);
-        let old = self.ranges.replace(slot, range.clone());
-        match (&old, &range) {
+        let new_meta = range.as_ref().map(|(s, f, t)| (std::sync::Arc::as_ptr(s) as usize, *f, *t));
+        let old = self.ranges.replace(slot, range);
+        match (&old, &new_meta) {
             (None, Some(_)) => self.part_views[p] += 1,
             (Some(_), None) => self.part_views[p] -= 1,
             _ => {}
@@ -831,9 +885,8 @@ impl BufferSweep {
         }
         if let Some((old_shadow, old_from, old_to)) = old {
             let old_key = std::sync::Arc::as_ptr(&old_shadow) as usize;
-            if let Some((new_shadow, new_from, new_to)) = &range {
-                let new_key = std::sync::Arc::as_ptr(new_shadow) as usize;
-                if old_key == new_key && old_from == *new_from && old_to == *new_to {
+            if let Some((new_key, new_from, new_to)) = new_meta {
+                if old_key == new_key && old_from == new_from && old_to == new_to {
                     return;
                 }
                 if old_key == new_key
@@ -841,19 +894,21 @@ impl BufferSweep {
                     && span.1 < old_from
                     && old_to < span.2
                 {
-                    span.1 = span.1.min(*new_from);
-                    span.2 = span.2.max(*new_to);
+                    span.1 = span.1.min(new_from);
+                    span.2 = span.2.max(new_to);
                     return;
                 }
             }
             self.dirty_parts |= 1u16 << p;
             return;
         }
-        if let Some((shadow, from, to)) = range {
-            let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            let span = self.part_spans[p].entry(key).or_insert_with(|| (shadow, from, to));
-            span.1 = span.1.min(from);
-            span.2 = span.2.max(to);
+        if let Some((key, from, to)) = new_meta {
+            if let Some(span) = self.part_spans[p].get_mut(&key) {
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            } else if let Some((shadow, _, _)) = self.ranges.get(slot) {
+                self.part_spans[p].insert(key, (shadow.clone(), from, to));
+            }
         }
     }
 
@@ -875,7 +930,8 @@ impl BufferSweep {
             }
             self.part_views[p] = count;
         }
-        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+            std::collections::HashMap::with_capacity_and_hasher(self.last_spans, Default::default());
         for part in &self.part_spans {
             for (&key, (shadow, from, to)) in part {
                 let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
@@ -883,6 +939,7 @@ impl BufferSweep {
                 span.2 = span.2.max(*to);
             }
         }
+        self.last_spans = spans.len();
         let views: u32 = self.part_views.iter().sum();
         (spans, views)
     }
@@ -894,30 +951,80 @@ impl<T> HeapRanges<T> {
         let _ = self.replace(slot, range);
     }
 
-    fn replace(&mut self, slot: u32, range: Option<(T, u64, u64)>) -> Option<(T, u64, u64)> {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
+    fn clear(&mut self) {
+        for part in &mut self.parts {
+            for (slot, _) in part.drain(..) {
+                self.index[slot as usize] = u32::MAX;
+            }
+        }
+    }
+
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        let slot_idx = slot as usize;
+        let &idx = self.index.get(slot_idx)?;
+        if idx == u32::MAX {
             return None;
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        let p = slot_idx % (HEAP_ROUND as usize);
+        Some(&self.parts[p][idx as usize].1)
+    }
+
+    fn replace(&mut self, slot: u32, range: Option<(T, u64, u64)>) -> Option<(T, u64, u64)> {
+        let slot_idx = slot as usize;
+        let p = slot_idx % (HEAP_ROUND as usize);
+        let Some(range) = range else {
+            if slot_idx >= self.index.len() {
+                return None;
+            }
+            let idx = self.index[slot_idx];
+            if idx == u32::MAX {
+                return None;
+            }
+            self.index[slot_idx] = u32::MAX;
+            let idx = idx as usize;
+            let (_, old) = self.parts[p].swap_remove(idx);
+            if let Some(&(moved_slot, _)) = self.parts[p].get(idx) {
+                self.index[moved_slot as usize] = idx as u32;
+            }
+            return Some(old);
+        };
+        if slot_idx >= self.index.len() {
+            self.index.resize(slot_idx + 1, u32::MAX);
         }
-        std::mem::replace(&mut self.0[slot], range)
+        let idx = self.index[slot_idx];
+        if idx == u32::MAX {
+            self.index[slot_idx] = self.parts[p].len() as u32;
+            self.parts[p].push((slot, range));
+            None
+        } else {
+            Some(std::mem::replace(&mut self.parts[p][idx as usize].1, range))
+        }
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        debug_assert_eq!(parts, HEAP_ROUND as u32);
+        let _ = parts;
+        for (slot, _) in self.parts[part as usize].drain(..) {
+            self.index[slot as usize] = u32::MAX;
+        }
     }
 
     fn part_ranges(&self, part: u32, parts: u32) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().skip(part as usize).step_by(parts as usize).flatten()
+        debug_assert_eq!(parts, HEAP_ROUND as u32);
+        let _ = parts;
+        self.parts[part as usize].iter().map(|(_, r)| r)
     }
 
     #[cfg(test)]
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.parts.iter().flatten().map(|(_, r)| r)
+    }
+
+    #[cfg(test)]
+    fn is_none(&self, slot: u32) -> bool {
+        self.index.get(slot as usize).is_none_or(|&idx| idx == u32::MAX)
     }
 }
 
@@ -930,7 +1037,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -941,7 +1048,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.is_none(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -960,7 +1067,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1240,21 +1347,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
         let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
-        // (After each piece while the device lives: a cheap query.)
-        if alive
-            && let Some(why) = crate::descriptor::host::device_removed()
-            && !GONE.swap(true, Ordering::Relaxed)
-        {
-            let last: Vec<String> = parts[n]
-                .iter()
-                .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                .map(|s| s.chars().take(200).collect())
-                .collect();
-            tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
-            crate::host::log_removal_context();
-        }
         let _ = found[n].set(looked);
     });
+    if alive
+        && let Some(why) = crate::descriptor::host::device_removed()
+        && !GONE.swap(true, Ordering::Relaxed)
+    {
+        tracing::error!(why, "the host device went while buffer views of the heap were made");
+        crate::host::log_removal_context();
+    }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -1272,6 +1373,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover (merged from the cached
     // per-part spans rather than rescanning every slot in `ranges`).
     let (spans, views) = kept.spans();
+    let copies = spans.len();
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -1284,22 +1386,33 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
-        if every > 1 && shadow.unwatched() {
-            let id = shadow.id();
-            if let Some(&(last, low, high)) = kept.unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
-            {
-                next_unwatched.insert(id, (last, low, high));
-                continue;
+    let mut found = Vec::with_capacity(copies);
+    if every > 1 {
+        let mut next_unwatched = std::collections::HashMap::with_capacity(kept.unwatched.len());
+        for (_, (shadow, from, to)) in spans {
+            if shadow.unwatched() {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = kept.unwatched.get(&id)
+                    && frame >= last && frame - last < every && low <= from && to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, from, to));
             }
-            next_unwatched.insert(id, (frame, *from, *to));
+            let end = to.min(from + shadow.left(from));
+            found.push((shadow, from, end));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        kept.unwatched = next_unwatched;
+    } else {
+        if !kept.unwatched.is_empty() {
+            kept.unwatched.clear();
+        }
+        for (_, (shadow, from, to)) in spans {
+            let end = to.min(from + shadow.left(from));
+            found.push((shadow, from, end));
+        }
     }
-    kept.unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -1316,7 +1429,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -1564,6 +1677,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.prev_builder_pipeline = None;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3242,9 +3356,8 @@ impl State {
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
-        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
-            .flatten();
+        let group_threads = p.stages.first().and_then(|s| s.translated().threads);
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions()).then_some(group_threads).flatten();
         let threads = [x, y, z];
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
@@ -3256,28 +3369,15 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
-        // A stage of the structure builder reads what the stage before it
-        // stored (header offsets, scratch counters); without a UAV barrier the
-        // host GPU may overlap stages and read stale compacted sizes.
-        static AFTER_BUILDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // Coalesce BVH structure-builder UAV barriers per list & pipeline stage
+        // (`VICTORY_BVH_BARRIER`: 0=off, 1/default=per-stage+size/copy+exit,
+        // 2=per-dispatch) instead of draining the GPU on every builder dispatch.
         let builder = crate::pipeline::is_builder(self.pipeline as This);
-        let key = std::ptr::from_ref(list) as usize;
-        let follows = AFTER_BUILDER.load(Ordering::Relaxed) == key;
-        if builder_barrier() && (builder || follows) {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            };
-            // SAFETY: an open list; a barrier that names no resource.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-            AFTER_BUILDER.store(if builder { key } else { 0 }, Ordering::Relaxed);
+        let cur = self.pipeline as u64;
+        if should_emit_builder_barrier(builder_barrier(), self.prev_builder_pipeline, builder, cur, group_threads) {
+            Self::emit_uav_barrier(list);
         }
-        // SAFETY: an open list with everything set.
+        self.prev_builder_pipeline = builder.then_some(cur);
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -3789,6 +3889,7 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    self.flush_builder_barrier(list);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -4349,6 +4450,7 @@ impl State {
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if ran {
+            self.flush_builder_barrier(list);
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -4464,6 +4566,7 @@ impl State {
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
+            self.flush_builder_barrier(list);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -4793,6 +4896,17 @@ impl State {
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
+        }
+        if kind == DISPATCH {
+            let builder = crate::pipeline::is_builder(self.pipeline as This);
+            let cur = self.pipeline as u64;
+            let group_threads = p.stages.first().and_then(|s| s.translated().threads);
+            if should_emit_builder_barrier(builder_barrier(), self.prev_builder_pipeline, builder, cur, group_threads) {
+                Self::emit_uav_barrier(list);
+            }
+            self.prev_builder_pipeline = builder.then_some(cur);
+        } else {
+            self.flush_builder_barrier(list);
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -5552,13 +5666,73 @@ mod aliased_recheck_tests {
     }
 }
 
-/// Whether the structure builder's dispatches are kept apart by a UAV barrier
-/// (`VICTORY_BVH_BARRIER=0`: not). Prevents compacted-size queries from reading
-/// a structure's header before the build stage stores its node count.
-fn builder_barrier() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0"));
-    *ON
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuilderBarrier {
+    Off,
+    Stage,
+    Every,
+}
+
+fn builder_barrier_mode(val: Option<&str>) -> BuilderBarrier {
+    match val.map(str::trim) {
+        Some("0") => BuilderBarrier::Off,
+        Some("2") => BuilderBarrier::Every,
+        _ => BuilderBarrier::Stage,
+    }
+}
+
+/// Whether the structure builder's dispatches are separated by UAV barriers:
+/// default/`1` emits barriers on builder stage transitions, `asks_size`
+/// (`[1, 1, 1]`), compacted copies (`[32, 1, 1]`), and builder sequence exit;
+/// `2` emits a barrier on every builder dispatch; `0` disables them.
+fn builder_barrier() -> BuilderBarrier {
+    static MODE: std::sync::LazyLock<BuilderBarrier> = std::sync::LazyLock::new(|| {
+        let val = std::env::var("VICTORY_BVH_BARRIER").ok();
+        builder_barrier_mode(val.as_deref())
+    });
+    *MODE
+}
+
+fn should_emit_builder_barrier(
+    mode: BuilderBarrier,
+    prev: Option<u64>,
+    builder: bool,
+    cur: u64,
+    group_threads: Option<[u32; 3]>,
+) -> bool {
+    match mode {
+        BuilderBarrier::Off => false,
+        BuilderBarrier::Every => builder || prev.is_some(),
+        BuilderBarrier::Stage => {
+            if builder {
+                prev != Some(cur) || matches!(group_threads, Some([1, 1, 1]) | Some([32, 1, 1]))
+            } else {
+                prev.is_some()
+            }
+        }
+    }
+}
+
+impl State {
+    fn emit_uav_barrier(list: &HostList) {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: an open list; a barrier that names no resource.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
+
+    fn flush_builder_barrier(&mut self, list: &HostList) {
+        if self.prev_builder_pipeline.take().is_some() && builder_barrier() != BuilderBarrier::Off {
+            Self::emit_uav_barrier(list);
+        }
+    }
 }
 
 /// `VICTORY_TABLED_LEVELS=0`: a slot picked by index counts as uploaded by
@@ -5567,4 +5741,33 @@ fn tabled_levels() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"));
     *ON
+}
+
+#[cfg(test)]
+mod builder_barrier_tests {
+    use super::{BuilderBarrier, builder_barrier_mode, should_emit_builder_barrier};
+
+    #[test]
+    fn coalesces_same_stage_and_barriers_transitions_size_copy_and_exit() {
+        assert_eq!(builder_barrier_mode(None), BuilderBarrier::Stage);
+        assert_eq!(builder_barrier_mode(Some("1")), BuilderBarrier::Stage);
+        assert_eq!(builder_barrier_mode(Some("2")), BuilderBarrier::Every);
+        assert_eq!(builder_barrier_mode(Some("0")), BuilderBarrier::Off);
+
+        // First dispatch of stage A: barrier; repeated stage A: skipped.
+        assert!(should_emit_builder_barrier(BuilderBarrier::Stage, None, true, 0xA, Some([64, 1, 1])));
+        assert!(!should_emit_builder_barrier(BuilderBarrier::Stage, Some(0xA), true, 0xA, Some([64, 1, 1])));
+        // Switching to stage B: barrier; repeated stage B: skipped.
+        assert!(should_emit_builder_barrier(BuilderBarrier::Stage, Some(0xA), true, 0xB, Some([64, 1, 1])));
+        assert!(!should_emit_builder_barrier(BuilderBarrier::Stage, Some(0xB), true, 0xB, Some([64, 1, 1])));
+        // asks_size ([1,1,1]) and compacted copy ([32,1,1]) always barrier even on same pipeline.
+        assert!(should_emit_builder_barrier(BuilderBarrier::Stage, Some(0xC), true, 0xC, Some([1, 1, 1])));
+        assert!(should_emit_builder_barrier(BuilderBarrier::Stage, Some(0xD), true, 0xD, Some([32, 1, 1])));
+        // Exiting builder sequence to non-builder: barrier once, then none.
+        assert!(should_emit_builder_barrier(BuilderBarrier::Stage, Some(0xD), false, 0xE, Some([64, 1, 1])));
+        assert!(!should_emit_builder_barrier(BuilderBarrier::Stage, None, false, 0xE, Some([64, 1, 1])));
+        // Mode 2 (Every) barriers repeated same-stage dispatches; Off never barriers.
+        assert!(should_emit_builder_barrier(BuilderBarrier::Every, Some(0xA), true, 0xA, Some([64, 1, 1])));
+        assert!(!should_emit_builder_barrier(BuilderBarrier::Off, Some(0xA), true, 0xB, Some([1, 1, 1])));
+    }
 }
