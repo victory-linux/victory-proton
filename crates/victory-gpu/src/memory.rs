@@ -80,12 +80,29 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An arena's bytes.
-const ARENA: u64 = 64 << 20;
+/// An arena's bytes (256 MiB = 4,096 pages; directory entry dword 1 holds a
+/// full 32-bit byte offset up to 4 GiB).
+const ARENA: u64 = 256 << 20;
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
 const MOST: usize = 3 << 14;
+/// Soft cap on arena pages held (1.5 GiB; configurable via `VICTORY_MEMORY_SOFT_PAGES`).
+const SOFT_PAGES: usize = 24_576;
+/// Minimum frames since last use before soft-cap LRU may evict a non-packed page.
+const EVICT_YOUNG: u64 = 16;
+
+fn parse_soft_pages(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(SOFT_PAGES, |n| n.min(MOST))
+}
+
+fn soft_pages() -> usize {
+    static CAP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        parse_soft_pages(std::env::var("VICTORY_MEMORY_SOFT_PAGES").ok().as_deref())
+    });
+    *CAP
+}
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -222,8 +239,9 @@ struct Held {
     copy: usize,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
-    /// The frame it was last looked at in, and the one it came in.
+    /// The frame it was last looked at in, last actively used in, and born in.
     looked: u64,
+    used: u64,
     born: u64,
     /// Which of all holdings this is (a page given back may come again).
     serial: u64,
@@ -335,10 +353,12 @@ struct Stats {
     left: [u64; 3],
     low: u64,
     builders: u64,
-    /// Fault pages given back, wanted again soon, gone with title memory, adopted.
+    /// Fault pages given back, wanted again soon, gone with title memory,
+    /// soft-cap LRU evicted, adopted.
     given: u64,
     again: u64,
     dead: u64,
+    evicted: u64,
     adopted: u64,
     /// Faults by what found them: loads, loads of programs that trace rays,
     /// stores, stores of such programs.
@@ -484,6 +504,9 @@ impl Memory {
     /// builder/store did), taking an arena page only within [`Self::fault_room`].
     fn map_for(&mut self, page: u64, fault: Option<bool>) -> bool {
         if self.copy_of(page).is_some() {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.used = self.frame;
+            }
             if fault.is_none() {
                 self.adopt(page);
             }
@@ -538,7 +561,11 @@ impl Memory {
             (self.full, self.turned) = (true, true);
             return false;
         }
-        if self.pages.len() >= MOST && !self.give_back() {
+        let cap = soft_pages();
+        if self.pages.len() >= cap && self.free.is_empty() {
+            self.evict_soft(cap.saturating_sub(SPARE.min(cap / 4)));
+        }
+        if self.pages.len() >= MOST && !self.give_back() && self.evict_soft(MOST - 1) == 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
@@ -611,18 +638,30 @@ impl Memory {
         false
     }
 
-    /// `page`, held from a fault, is given up: its place is free and shaders
-    /// find it empty again.
+    /// `page` is given up: its place is free and shaders find it empty again.
     fn let_go(&mut self, page: u64) {
         let Some(held) = self.pages.remove(&page) else { return };
         if held.fault != 0 {
             self.fault_held[usize::from(held.fault) - 1] -= 1;
         }
         self.free.push((held.copy, held.at));
+        let entry = self.entry(page);
         // SAFETY: an entry of the directory, under the mutex.
-        unsafe { self.entry(page).write_volatile(0) };
+        unsafe { entry.write_volatile(0) };
+        crate::watch::wrote(entry as usize, 8);
     }
 
+    /// Evicts oldest non-packed (`owners == 0`) arena pages unused for at
+    /// least [`EVICT_YOUNG`] frames until `self.pages.len() <= target`.
+    fn evict_soft(&mut self, target: usize) -> usize {
+        let victims = evict_candidates(&self.pages, self.frame, target, EVICT_YOUNG);
+        let count = victims.len();
+        for page in victims {
+            self.let_go(page);
+        }
+        self.stats.evicted += count as u64;
+        count
+    }
     /// The age in frames of the oldest page held from a fault.
     fn oldest(&mut self) -> u64 {
         let mut age = 0;
@@ -662,7 +701,7 @@ impl Memory {
         let serial = self.holdings;
         self.pages.insert(
             page,
-            Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, serial, fault: 0, owners: 0, theirs: false },
+            Held { at, copy, taken: 0, looked: u64::MAX, used: self.frame, born: self.frame, serial, fault: 0, owners: 0, theirs: false },
         );
         self.order.push((page, serial));
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
@@ -673,13 +712,15 @@ impl Memory {
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+            let release = match self.pages.get_mut(&page) {
+                Some(held) => {
+                    held.owners = held.owners.saturating_sub(1);
+                    held.owners == 0 && held.theirs
+                }
+                None => continue,
+            };
+            if release {
+                self.let_go(page);
             }
         }
         self.stats.gone += 1;
@@ -696,24 +737,33 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
-        for _ in 0..self.order.len().div_ceil(SWEEP) {
-            self.sweep = (self.sweep + 1) % self.order.len();
-            let (page, serial) = self.order[self.sweep];
-            let fault = self.pages.get(&page).filter(|h| h.serial == serial).map(|h| h.fault);
-            let dead = fault.is_some_and(|f| f != 0)
-                && (self.frame / SWEEP as u64 + page).is_multiple_of(4)
-                && !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize);
-            if dead {
-                self.let_go(page);
-                self.stats.dead += 1;
-            }
-            if fault.is_some() && !dead {
+        let steps = self.order.len().div_ceil(SWEEP);
+        for _ in 0..steps {
+            let dir = self.directory.0;
+            let (bring, dead, gone) = sweep_order_step(
+                &mut self.pages,
+                &mut self.order,
+                &mut self.sweep,
+                &mut self.packed,
+                &mut self.free,
+                &mut self.fault_held,
+                self.frame,
+                |page| crate::texture::committed((page * PAGE) as *const u8, PAGE as usize),
+                |page| {
+                    debug_assert!(page < u64::from(MEMORY_PAGES));
+                    // SAFETY: an entry of the directory, under the mutex.
+                    let entry = unsafe { dir.add(page as usize * 2) };
+                    // SAFETY: as above.
+                    unsafe { entry.write_volatile(0) };
+                    crate::watch::wrote(entry as usize, 8);
+                },
+            );
+            self.stats.dead += dead;
+            self.stats.gone += gone;
+            if let Some(page) = bring {
                 self.bring(page, page + 1);
-            } else {
-                self.order.swap_remove(self.sweep);
-                if self.order.is_empty() {
-                    break;
-                }
+            } else if self.order.is_empty() {
+                break;
             }
         }
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
@@ -902,19 +952,21 @@ impl Memory {
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
-        let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        let Some(held) = self.pages.get_mut(&page) else { return };
+        held.used = self.frame;
+        let (copy, held_at) = (held.copy, held.at);
+        let shadow = &self.copies[copy];
+        let base = held_at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            let ours = unsafe { std::slice::from_raw_parts_mut((held_at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::wrote(held_at + at, n);
             }
             at += n;
         }
@@ -1115,6 +1167,11 @@ impl Memory {
         self.wanted_pages[1] = 0;
         let now_frame = self.frame;
         self.given.retain(|_, given| now_frame.wrapping_sub(given.0) < 2 * FAULT_YOUNG);
+        if self.order.len() > 2 * self.pages.len() + 4096 {
+            let pages = &self.pages;
+            self.order.retain(|&(p, serial)| pages.get(&p).is_some_and(|h| h.serial == serial));
+            self.sweep = if self.order.is_empty() { 0 } else { self.sweep % self.order.len() };
+        }
         for kind in 0..2 {
             if self.fault_order[kind].len() > 2 * self.fault_held[kind] + 4096 {
                 let pages = &self.pages;
@@ -1131,7 +1188,7 @@ impl Memory {
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
              from faults {} pages held ({} MB of at most {}: walkers {}, builder/stores {}), oldest {} frames; \
-             since the last line {} made, {} given back ({} wanted again within {} frames), {} dead, {} adopted; \
+             since the last line {} made, {} given back ({} wanted again within {} frames), {} dead, {} evicted, {} adopted; \
              faults/f: {:.1} loads, {:.1} loads RT, {:.1} stores, {:.1} stores RT, {:.1} in window, {:.1} not title ({:.1} <4G), {:.1} over frame, {:.1} no room, {:.1} builder/store; \
              {} big copies sized; wanted >4G: {} since last, {} in all",
             self.pages.len(),
@@ -1167,6 +1224,7 @@ impl Memory {
             s.again,
             FAULT_SOON,
             s.dead,
+            s.evicted,
             s.adopted,
             s.kinds[0] as f64 / frames,
             s.kinds[1] as f64 / frames,
@@ -1253,6 +1311,98 @@ fn noted(mut raw: Vec<(u64, bool)>) -> Vec<(u64, bool)> {
 /// or all there are.
 fn goes_first(held: [usize; 2]) -> usize {
     usize::from(held[0] == 0 || held[1] > FAULT_PAGES / 2)
+}
+
+/// Selects oldest non-packed (`owners == 0`) arena pages unused for at least
+/// `min_age` frames to bring `pages.len()` down to `target`.
+fn evict_candidates(pages: &HashMap<u64, Held>, frame: u64, target: usize, min_age: u64) -> Vec<u64> {
+    let Some(need) = pages.len().checked_sub(target).filter(|&n| n > 0) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u64, u64, u64)> = pages
+        .iter()
+        .filter(|(_, h)| h.owners == 0 && frame.wrapping_sub(h.used) >= min_age)
+        .map(|(&page, h)| (h.used, h.serial, page))
+        .collect();
+    if candidates.len() > need {
+        candidates.select_nth_unstable(need);
+        candidates.truncate(need);
+    }
+    candidates.into_iter().map(|(_, _, page)| page).collect()
+}
+
+/// One step of [`Memory::look_again`]'s page sweep: reclaims any uncommitted
+/// title page (fault, view, geometry, sized copy, or packed) while keeping
+/// `owners`, `fault_held`, `free`, and directory entries consistent.
+#[allow(clippy::too_many_arguments)]
+fn sweep_order_step(
+    pages: &mut HashMap<u64, Held>,
+    order: &mut Vec<(u64, u64)>,
+    sweep: &mut usize,
+    packed: &mut HashMap<u64, Packed>,
+    free: &mut Vec<(usize, usize)>,
+    fault_held: &mut [usize; 2],
+    frame: u64,
+    mut committed: impl FnMut(u64) -> bool,
+    mut clear_entry: impl FnMut(u64),
+) -> (Option<u64>, u64, u64) {
+    if order.is_empty() {
+        return (None, 0, 0);
+    }
+    *sweep = (*sweep + 1) % order.len();
+    let (page, serial) = order[*sweep];
+    let owners = pages.get(&page).filter(|h| h.serial == serial).map(|h| h.owners);
+    let dead = owners.is_some()
+        && (frame / SWEEP as u64 + page).is_multiple_of(4)
+        && !committed(page);
+    let (mut dead_count, mut gone_count) = (0u64, 0u64);
+    if dead {
+        if owners.is_some_and(|o| o > 0) {
+            let stale: Vec<u64> = packed
+                .iter()
+                .filter(|&(&a, p)| a / PAGE <= page && page <= (a + p.len - 1) / PAGE)
+                .map(|(&a, _)| a)
+                .collect();
+            for a in stale {
+                if let Some(p) = packed.remove(&a) {
+                    for pg in a / PAGE..=(a + p.len - 1) / PAGE {
+                        let release = match pages.get_mut(&pg) {
+                            Some(h) => {
+                                h.owners = h.owners.saturating_sub(1);
+                                h.owners == 0 && h.theirs
+                            }
+                            None => continue,
+                        };
+                        if release && let Some(h) = pages.remove(&pg) {
+                            if h.fault != 0 {
+                                fault_held[usize::from(h.fault) - 1] -= 1;
+                            }
+                            free.push((h.copy, h.at));
+                            clear_entry(pg);
+                        }
+                    }
+                    gone_count += 1;
+                }
+            }
+        }
+        if pages.get(&page).is_some_and(|h| h.serial == serial && h.owners == 0)
+            && let Some(h) = pages.remove(&page)
+        {
+            if h.fault != 0 {
+                fault_held[usize::from(h.fault) - 1] -= 1;
+            }
+            free.push((h.copy, h.at));
+            clear_entry(page);
+            dead_count += 1;
+        }
+    }
+    let live = !dead && pages.get(&page).is_some_and(|h| h.serial == serial);
+    if live {
+        (Some(page), dead_count, gone_count)
+    } else {
+        order.swap_remove(*sweep);
+        (None, dead_count, gone_count)
+    }
 }
 
 /// Sets `page`'s bit; whether it was not set.
@@ -1348,6 +1498,7 @@ pub(crate) fn ready(
         (m.room, m.full) = (None, false);
         m.take_faults();
         m.look_again();
+        m.evict_soft(soft_pages());
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
@@ -1403,7 +1554,13 @@ pub(crate) fn ready(
             }
         }
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    if builds && m.free.len() < SPARE {
+        let cap = soft_pages();
+        if m.pages.len() + m.free.len() >= cap {
+            m.evict_soft(cap.saturating_sub(SPARE));
+        }
+        while m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    }
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1814,5 +1971,101 @@ mod tests {
         assert!(is_size_slot(slot - 8, 16));
         assert!(!is_size_slot(slot + 8, 8));
         assert!(!is_size_slot(slot, 0));
+    }
+
+    fn test_held(at: usize, serial: u64, used: u64, fault: u8, owners: u32, theirs: bool) -> Held {
+        Held { at, copy: 0, taken: 0, looked: u64::MAX, used, born: used, serial, fault, owners, theirs }
+    }
+
+    #[test]
+    fn uncommitted_non_fault_and_packed_pages_are_reclaimed() {
+        let mut pages = HashMap::new();
+        let mut order = Vec::new();
+        let mut packed = HashMap::new();
+        let mut free = Vec::new();
+        let mut fault_held = [1, 0];
+        let mut cleared = Vec::new();
+
+        // Page 4: non-fault view page (uncommitted -> must be reclaimed).
+        // Page 8: fault walker page (uncommitted -> reclaimed + fault_held decremented).
+        // Page 12: packed-owned `theirs` page (uncommitted -> packed gone + reclaimed).
+        // Page 16: packed-owned non-`theirs` page (uncommitted -> packed gone + reclaimed).
+        // Page 20: committed non-fault page (stays live and is brought).
+        pages.insert(4, test_held(0x1000, 1, 10, 0, 0, false));
+        pages.insert(8, test_held(0x2000, 2, 10, 1, 0, false));
+        pages.insert(12, test_held(0x3000, 3, 10, 0, 1, true));
+        pages.insert(16, test_held(0x4000, 4, 10, 0, 1, false));
+        pages.insert(20, test_held(0x5000, 5, 10, 0, 0, false));
+        for &(p, s) in &[(4, 1), (8, 2), (12, 3), (16, 4), (20, 5)] {
+            order.push((p, s));
+        }
+        packed.insert(12 * PAGE, Packed { frame: 10, len: PAGE, header: 1 });
+        packed.insert(16 * PAGE, Packed { frame: 10, len: PAGE, header: 2 });
+
+        // All test page numbers are multiples of 4, so at frame 0 `(0 + page) % 4 == 0`.
+        let mut sweep = order.len() - 1;
+        let mut brought = Vec::new();
+        let mut dead_total = 0;
+        let mut gone_total = 0;
+        for _ in 0..8 {
+            let (bring, dead, gone) = sweep_order_step(
+                &mut pages,
+                &mut order,
+                &mut sweep,
+                &mut packed,
+                &mut free,
+                &mut fault_held,
+                0,
+                |p| p == 20,
+                |p| cleared.push(p),
+            );
+            if let Some(p) = bring {
+                brought.push(p);
+            }
+            dead_total += dead;
+            gone_total += gone;
+        }
+
+        assert_eq!(pages.keys().copied().collect::<Vec<_>>(), vec![20]);
+        assert!(packed.is_empty());
+        assert_eq!(fault_held, [0, 0]);
+        assert_eq!(free.len(), 4);
+        cleared.sort_unstable();
+        assert_eq!(cleared, vec![4, 8, 12, 16]);
+        assert_eq!(dead_total, 3);
+        assert_eq!(gone_total, 2);
+        assert!(brought.contains(&20));
+    }
+
+    #[test]
+    fn soft_cap_evicts_oldest_non_packed_pages_and_keeps_packed_and_young() {
+        let mut pages = HashMap::new();
+        let frame = 100;
+        // Oldest non-packed pages (eligible, ordered by used then serial).
+        pages.insert(1, test_held(0x1000, 1, 10, 0, 0, false));
+        pages.insert(2, test_held(0x2000, 2, 20, 0, 0, false));
+        pages.insert(3, test_held(0x3000, 3, 50, 0, 0, false));
+        // Packed page (owners > 0): never evicted even though very old.
+        pages.insert(4, test_held(0x4000, 4, 1, 0, 1, true));
+        // Young non-packed page (age < EVICT_YOUNG): never evicted.
+        pages.insert(5, test_held(0x5000, 5, frame - EVICT_YOUNG + 1, 0, 0, false));
+
+        // Under cap: nothing evicted.
+        assert!(evict_candidates(&pages, frame, 5, EVICT_YOUNG).is_empty());
+
+        // Cap at 3 -> need 2 victims -> picks the two oldest eligible pages (1 and 2).
+        let mut victims = evict_candidates(&pages, frame, 3, EVICT_YOUNG);
+        victims.sort_unstable();
+        assert_eq!(victims, vec![1, 2]);
+
+        // Cap at 1 -> only 3 eligible pages exist (1, 2, 3); packed (4) and young (5) are preserved.
+        let mut all_eligible = evict_candidates(&pages, frame, 1, EVICT_YOUNG);
+        all_eligible.sort_unstable();
+        assert_eq!(all_eligible, vec![1, 2, 3]);
+
+        assert_eq!(parse_soft_pages(None), SOFT_PAGES);
+        assert_eq!(parse_soft_pages(Some("16384")), 16384);
+        assert_eq!(parse_soft_pages(Some("999999")), MOST);
+        assert_eq!(ARENA, 256 << 20);
     }
 }

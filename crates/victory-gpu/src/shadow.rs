@@ -750,17 +750,30 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Parallel copy threshold for [`copy_all`] / [`copy_all_with`] (512 KiB).
+const COPY_ALL_WIDE: usize = 512 << 10;
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
+#[allow(dead_code)]
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+    // SAFETY: forwarded from `copy_all`'s non-overlapping range contract.
+    copy_all_with(copies, |src, dst, len| unsafe { std::ptr::copy_nonoverlapping(src, dst, len) });
+}
+
+/// [`copy_all`] using a custom non-overlapping copy routine (e.g. AVX2 WC
+/// streaming copy in `host::send`).
+pub(crate) fn copy_all_with(copies: Vec<(usize, usize, usize)>, copy: unsafe fn(*const u8, *mut u8, usize)) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes > COPY_ALL_WIDE {
+        let threads = (wide_threads() + 1).max(2);
+        let chunk = (bytes / threads).clamp(128 << 10, WIDE_JOB).next_multiple_of(64);
+        wide(copy_jobs_with(copies, chunk, copy));
         return;
     }
     for (src, dst, len) in copies {
         // SAFETY: the caller's ranges.
-        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        unsafe { copy(src as *const u8, dst as *mut u8, len) };
     }
 }
 
@@ -1676,6 +1689,17 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    // SAFETY: non-overlapping ranges from callers.
+    copy_jobs_with(copies, WIDE_JOB, |src, dst, len| unsafe { std::ptr::copy_nonoverlapping(src, dst, len) })
+}
+
+/// [`copy_jobs`] with a chosen chunk size and copy routine.
+fn copy_jobs_with(
+    copies: Vec<(usize, usize, usize)>,
+    chunk: usize,
+    copy: unsafe fn(*const u8, *mut u8, usize),
+) -> Vec<Job> {
+    let chunk = chunk.max(64);
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1684,9 +1708,8 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
         if !group.is_empty() {
             jobs.push(Box::new(move || {
                 for (src, dst, len) in group {
-                    // SAFETY: the caller's ranges: a host copy's mapping and
-                    // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    // SAFETY: the caller's ranges do not overlap.
+                    unsafe { copy(src as *const u8, dst as *mut u8, len) };
                 }
             }));
         }
@@ -1694,11 +1717,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (chunk - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= chunk {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -4381,21 +4404,37 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
-                }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                // Single fused AVX2 compare+put pass (`word_runs_put`) keeps exact
+                // changed dwords without overwriting untouched GPU-written dwords
+                // on `changes_only` copies, and marks `self.changed` once per page.
+                let (runs_count, changed_bytes) = if whole {
+                    held.copy_from_slice(title);
+                    if n > 0 {
+                        self.changed(at - start, at - start + n);
+                        self.card_changed(at - start, at - start + n);
+                        (1u64, n as u64)
+                    } else {
+                        (0u64, 0u64)
+                    }
+                } else {
+                    let runs = word_runs_put(at, title, held);
+                    if let (Some(&(first, _)), Some(&(last_a, last_len))) = (runs.first(), runs.last()) {
+                        self.changed(at - start + first, at - start + last_a + last_len);
+                        self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                        (runs.len() as u64, runs.iter().map(|r| r.1 as u64).sum())
+                    } else {
+                        (0u64, 0u64)
+                    }
+                };
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
+                if runs_count == 0 {
                     SEND[1].fetch_add(n as u64, Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                SEND[2].fetch_add(changed_bytes, Ordering::Relaxed);
+                SEND[3].fetch_add(runs_count, Ordering::Relaxed);
                 at += n;
             }
         });
@@ -4957,6 +4996,45 @@ mod land_tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         (*seed >> 8) as usize
+    }
+    /// `Shadow::take` on a `changes_only` copy sends whole pages when unknown
+    /// and only exact differing dwords (via fused AVX2 `word_runs_put`) when
+    /// known, preserving untouched dwords on the card.
+    #[test]
+    fn take_changes_only_tracks_exact_changed_dwords() {
+        const LEN: usize = 2 * PIECE;
+        let title = memory(LEN, false);
+        let Some(shadow) = copy_of(title, LEN) else {
+            return;
+        };
+        shadow.keep_stores();
+        // SAFETY: `title` is our `LEN`-byte allocation.
+        let src = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(29) ^ (i >> 8)) as u8;
+        }
+        // Initial unknown take sends the whole range.
+        assert_eq!(shadow.take(title, title + LEN, false), LEN);
+        assert_eq!(shadow.take_dirty(), vec![(0, LEN)]);
+        assert_eq!(shadow.card_held(0, LEN), src);
+
+        // Second known take with no changes emits no dirty runs.
+        assert_eq!(shadow.take(title, title + LEN, true), LEN);
+        assert!(shadow.take_dirty().is_empty());
+
+        // Modify sparse bytes across both 64 KiB pages (single bytes inside dwords
+        // and a contiguous multi-dword run).
+        src[13] ^= 0x55; // dword [12, 16)
+        src[520] ^= 0xAA; // dword [520, 524)
+        for b in &mut src[PIECE + 64..PIECE + 80] {
+            *b = b.wrapping_add(1);
+        }
+        assert_eq!(shadow.take(title, title + LEN, true), LEN);
+        assert_eq!(
+            shadow.take_dirty(),
+            vec![(12, 16), (520, 524), (PIECE + 64, PIECE + 80)]
+        );
+        assert_eq!(shadow.card_held(0, LEN), src);
     }
 
     /// [`Shadow::land_card`] leaves title memory and the CPU's side as

@@ -206,11 +206,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+            // Align each WC run to 64 bytes so `copy_wc` writes full 64-byte WC lines.
+            at += ((b - a) as u64).next_multiple_of(64);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
         copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        at += (words as u64 * 8).next_multiple_of(64);
     }
     if at == 0 {
         return None;
@@ -252,7 +253,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    crate::shadow::copy_all_with(moves, copy_wc);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }
@@ -337,5 +338,117 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    static HAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match HAS.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let has = std::arch::is_x86_feature_detected!("avx2");
+            HAS.store(if has { 1 } else { 2 }, Ordering::Relaxed);
+            has
+        }
+    }
+}
+
+/// Copies `len` bytes from `src` to Write-Combining `dst` (`D3D12_HEAP_TYPE_UPLOAD`)
+/// using 64-byte unrolled AVX2 non-temporal stores (`vmovntdq` + `sfence`) for
+/// `len >= 256`, filling full 64-byte WC write-combining buffers instead of
+/// falling back to slow WC `rep movsb`.
+///
+/// # Safety
+/// `src` is readable for `len` bytes, `dst` is writable for `len` bytes, and
+/// the two ranges do not overlap.
+pub(crate) unsafe fn copy_wc(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 256 && has_avx2() {
+        // SAFETY: caller guarantees valid non-overlapping ranges; CPU has AVX2.
+        unsafe { copy_wc_avx2(src, dst, len) };
+        return;
+    }
+    // SAFETY: caller guarantees valid non-overlapping ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+/// # Safety
+/// Same as [`copy_wc`], plus `len >= 256` and CPU has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::*;
+    // Align `dst` to 64 bytes so every pair of 32-byte `vmovntdq` writes one
+    // complete 64-byte WC line-fill buffer (and satisfies 32-byte alignment).
+    let misalign = (dst as usize) & 63;
+    if misalign != 0 {
+        let head = 64 - misalign;
+        // SAFETY: `len >= 256 > head`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            src = src.add(head);
+            dst = dst.add(head);
+        }
+        len -= head;
+    }
+    while len >= 64 {
+        // SAFETY: `src` has >= 64 bytes; `dst` is 64-byte aligned with >= 64 bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+            src = src.add(64);
+            dst = dst.add(64);
+        }
+        len -= 64;
+    }
+    if len >= 32 {
+        // SAFETY: `src` has >= 32 bytes; `dst` is 32-byte aligned with >= 32 bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len > 0 {
+        // SAFETY: remaining `len < 32` bytes lie inside both ranges.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    // Drain WC streaming stores before GPU copy commands observe them.
+    _mm_sfence();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_wc;
+
+    #[test]
+    fn copy_wc_matches_byte_for_byte_across_alignments_and_lengths() {
+        const CANARY: u8 = 0xA5;
+        const PAD: usize = 64;
+        let src: Vec<u8> = (0..5000usize).map(|i| (i.wrapping_mul(37).wrapping_add(11)) as u8).collect();
+        let lengths = [
+            0usize, 1, 7, 15, 31, 32, 63, 64, 127, 255, 256, 257, 287, 288, 289, 319, 320, 321, 511, 512, 513, 1024, 4096, 4099,
+        ];
+        for &dst_off in &[0usize, 1, 3, 15, 16, 31, 32, 33, 63] {
+            for &src_off in &[0usize, 1, 7, 31, 32, 63] {
+                for &len in &lengths {
+                    let mut dst = vec![CANARY; PAD + dst_off + len + PAD];
+                    let d = PAD + dst_off;
+                    // SAFETY: both slices hold `len` non-overlapping bytes.
+                    unsafe { copy_wc(src.as_ptr().add(src_off), dst.as_mut_ptr().add(d), len) };
+                    assert_eq!(&dst[d..d + len], &src[src_off..src_off + len], "dst_off={dst_off} src_off={src_off} len={len}");
+                    assert!(
+                        dst[..d].iter().chain(&dst[d + len..]).all(|&b| b == CANARY),
+                        "copy_wc wrote outside bounds: dst_off={dst_off} src_off={src_off} len={len}"
+                    );
+                }
+            }
+        }
     }
 }
