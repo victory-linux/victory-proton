@@ -1138,7 +1138,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = crate::shadow::find_root(address)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -2276,7 +2276,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = self.reserve_dynamic(host, 1) else {
                     return false;
                 };
@@ -2973,12 +2973,16 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
-            // The host copy holds these very bytes: nothing to upload.
+            let staged = crate::texture::is_staged(resource);
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // Only treat as table-uploaded if the staging buffer actually covers
+            // the mip levels THIS slot displays on the current host copy.
+            // `VICTORY_TABLED_LEVELS=0`: as before `72ad3345`.
+            let tabled = staged && (crate::texture::staged_covers(resource, first) || !tabled_levels());
+            // The host copy holds these very bytes: nothing to upload.
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -5554,5 +5558,13 @@ mod aliased_recheck_tests {
 fn builder_barrier() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// `VICTORY_TABLED_LEVELS=0`: a slot picked by index counts as uploaded by
+/// table draws whenever its texture has any staging buffer, regardless of mips.
+fn tabled_levels() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_TABLED_LEVELS").is_none_or(|v| v != "0"));
     *ON
 }

@@ -650,6 +650,12 @@ pub(crate) enum Rule {
     /// Never; a view that would be stale under [`Rule::Overlap`] is left
     /// out of the spans instead. `VICTORY_STALE_TEXTURES=0`, as before.
     Never,
+    /// As [`Rule::Start`], but a stale slot is not made null: it is made due
+    /// so the texture pass refreshes it from title memory while keeping its
+    /// current host view until then. Views at address 0 are still nulled.
+    /// `VICTORY_STALE_TEXTURES=due` (default; `MTrv0/VIctory-AMD-UM 0074263a`,
+    /// `anoyarou/VIctory-RDNA4-linux 7b9bd6fc`).
+    Due,
 }
 
 /// The first bytes of a placed texture that are its own under
@@ -689,7 +695,14 @@ impl Spans {
     /// with it ([`Rule`]) are stale: they are returned, and forgotten.
     /// Otherwise (a draw made the slot from what it held), and under
     /// [`Rule::Never`], a view that clashes with other spans is left out.
+    #[cfg(test)]
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
+        self.note_why(index, start, end, newer).into_iter().map(|(slot, _)| slot).collect()
+    }
+
+    /// [`Spans::note`], returning each stale slot paired with the start of the
+    /// span it held.
+    fn note_why(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<(u32, u64)> {
         let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end);
         if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
             return Vec::new();
@@ -701,7 +714,7 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
+            Rule::Start | Rule::Due => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
                 .map(|(at, _)| *at)
@@ -718,9 +731,10 @@ impl Spans {
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
                 // The first of them are said with both spans, to tell a
-                // replacement from a neighbour in one launch's log.
+                // replacement from a neighbour in one launch's log (skipping
+                // address 0 views without memory yet).
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+                if at != 0 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
                     tracing::info!(
                         slot = index,
                         start = format_args!("{start:#x}"),
@@ -734,7 +748,7 @@ impl Spans {
                 }
                 for slot in slots {
                     self.by_slot.remove(&slot);
-                    stale.push(slot);
+                    stale.push((slot, at));
                 }
             }
         }
@@ -891,12 +905,13 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 /// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
 /// until run 188.
 fn stale_rule() -> Rule {
-    static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
-    *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
+    static RULE: std::sync::LazyLock<Rule> = std::sync::LazyLock::new(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
-        _ => Rule::Start,
-    })
+        Ok("start") => Rule::Start,
+        _ => Rule::Due,
+    });
+    *RULE
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
@@ -1082,6 +1097,13 @@ impl TextureQueue {
         }
         self.live.remove(&index);
         was
+    }
+
+    /// A newer view made slot `index`'s stale in `frame` ([`Rule::Due`]):
+    /// make it due now as one whose memory changed so the texture pass
+    /// refreshes it instead of nulling it to black.
+    fn restore(&mut self, index: u32, frame: u64) {
+        self.changed(index, frame, frame);
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -2853,11 +2875,19 @@ impl HostHeap {
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
                     self.spanned.put(index);
-                    let stale = placed.note(index, start, end, !seen);
+                    let stale = placed.note_why(index, start, end, !seen);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
-                    stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
+                    stale
+                        .into_iter()
+                        .map(|(slot, at)| {
+                            // Made due, not null, under `Rule::Due`; at
+                            // address 0 nothing is there to read.
+                            let due = at != 0 && placed.rule == Rule::Due;
+                            (slot, if due { 0 } else { self.made.get(slot).unwrap_or(0) }, due)
+                        })
+                        .collect()
                 }
                 None => {
                     placed.forget(index);
@@ -2866,13 +2896,25 @@ impl HostHeap {
                 }
             }
         };
-        if !stale.is_empty() {
+        let stale: Vec<(u32, u64)> = if stale.is_empty() {
+            Vec::new()
+        } else {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let frame = crate::frame::current();
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for &(slot, _) in &stale {
-                textures.remove(slot);
+            let mut null = Vec::with_capacity(stale.len());
+            for (slot, key, due) in stale {
+                if due {
+                    // Brought up to date by the texture pass from what its
+                    // own view describes; until then it keeps showing its view.
+                    textures.restore(slot, frame);
+                } else {
+                    textures.remove(slot);
+                    null.push((slot, key));
+                }
             }
-        }
+            null
+        };
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
         if let Some((_, _, data)) = &self.strides
@@ -6489,6 +6531,39 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(spans.slots_in(0, u64::MAX), [1]);
     }
 
+    /// `VICTORY_STALE_TEXTURES=due` finds the same stale slots as `Rule::Start`
+    /// along with their old span starts.
+    #[test]
+    fn due_finds_what_start_finds_and_says_its_span_start() {
+        let at = 0x7_0000_0000u64;
+        for rule in [Rule::Start, Rule::Due] {
+            let mut spans = Spans { rule, ..Default::default() };
+            assert!(spans.note_why(1, at, at + 0x2c000, true).is_empty());
+            assert!(spans.note_why(2, at + 0x2000, at + 0x2e000, true).is_empty());
+            assert_eq!(spans.note_why(3, at, at + 0xac000, true), [(1, at)]);
+            assert_eq!(spans.note_why(4, at + 0x800, at + 0x1800, true), [(3, at)]);
+            assert!(spans.note_why(8, at + 0x900, at + 0x2900, false).is_empty());
+            let mut left = spans.slots_in(0, u64::MAX);
+            left.sort_unstable();
+            assert_eq!(left, [2, 4]);
+        }
+    }
+
+    /// Under `Rule::Due`, a stale slot is immediately re-queued as changed.
+    #[test]
+    fn a_slot_made_due_for_staleness_is_requeued_immediately() {
+        let mut q = TextureQueue::default();
+        q.written(5, 1, 0, false);
+        let first = q.due(1, 10)[0].1;
+        q.done(5, first);
+        assert!(q.due(u64::MAX, 10).is_empty());
+        q.restore(5, 7);
+        let due = q.due(7, 10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 5);
+        assert_ne!(due[0].1, first);
+    }
+
     /// The rule until run 188 (`VICTORY_STALE_TEXTURES=overlap`): a view
     /// written over memory that older views describe otherwise makes
     /// those stale; views of the same span are one texture's.
@@ -6553,9 +6628,17 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(heap.texture_slots_remapped(50), 1);
         assert_eq!(slots(50), []);
         assert_eq!(slots(51), [1]);
-        // A wider texture written at the same address: slot 1 is stale.
-        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
-        assert_eq!(slots(u64::MAX), [2]);
+        // A wider texture written at the same address: slot 1 is stale. By
+        // default it is made due, not null (`Rule::Due`); under
+        // `VICTORY_STALE_TEXTURES=start` it is handed back to be made null.
+        let null = heap.note_buffer(2, Some(&view(at, 128)), false);
+        if stale_rule() == Rule::Due {
+            assert_eq!(null, []);
+            assert!(slots(u64::MAX).contains(&2));
+        } else {
+            assert_eq!(null, [(1, 0)]);
+            assert_eq!(slots(u64::MAX), [2]);
+        }
     }
 
     /// A write of no placed texture view forgets the slot in the spans
@@ -6576,7 +6659,8 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(heap.note_buffer(1, Some(&view(at, 64)), false).is_empty());
         assert!(marked(1) && !marked(2));
         // Slot 1 made stale by slot 2: out of `by_slot`, still in `first`.
-        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
+        let null = heap.note_buffer(2, Some(&view(at, 128)), false);
+        assert_eq!(null, if stale_rule() == Rule::Due { vec![] } else { vec![(1, 0)] });
         assert!(marked(1) && marked(2));
         assert!(heap.placed.lock().unwrap().first.contains_key(&1));
         // Written with no view: forgotten, under the lock, and unmarked.

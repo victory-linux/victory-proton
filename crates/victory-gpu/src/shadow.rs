@@ -5276,7 +5276,32 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// As [`find`] with no length, for a root view a shader only reads (root CBV
+/// or root SRV): outside buffer objects, if the window would leave less than
+/// [`root_reach`] bytes before a 4 MiB cell line, bridge across the line so
+/// reads past it do not see zeros (`MTrv0/VIctory-AMD-UM acf59525`,
+/// `anoyarou/VIctory-RDNA4-linux 469403d4`). Root UAVs keep [`find`].
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, 1, false, root_reach())
+}
+
+/// `VICTORY_ROOT_REACH_KB=<n>` in bytes (256 unset; whole 64 KiB, at most
+/// one cell; 0 disables bridging past the cell's end).
+fn root_reach() -> u64 {
+    static REACH: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let kb = std::env::var("VICTORY_ROOT_REACH_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        if kb == 0 { 0 } else { (kb.min(4096) << 10).next_multiple_of(64 << 10) }
+    });
+    *REACH
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, len, any, 0)
+}
+
+/// [`lookup`]; `reach`: for an unsized ask outside buffer objects, the minimum
+/// bytes its window must hold past `address` (0: cell/root_window only).
+fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5296,7 +5321,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, reach);
             }
         }
     }
@@ -5309,7 +5334,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, reach);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5697,12 +5722,34 @@ pub(crate) fn window_over(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// The window `(start, bytes)` for an ask of `[address, end)` outside buffer
+/// objects: on `grid` with a length, on the 4 MiB grid without, or a bridge
+/// `(line - reach, 2 * reach)` over the 4 MiB line if the cell holds less than
+/// `reach` bytes from `address` on.
+fn ask_window(address: u64, end: u64, unsized_ask: bool, reach: u64, grid: u64) -> (u64, u64) {
+    if !unsized_ask {
+        return window_of(address, end, grid);
+    }
+    let (cell, len) = window_of(address, end, WINDOW);
+    let line = cell + WINDOW;
+    if reach == 0 || len != WINDOW || address.saturating_add(reach) <= line {
+        return (cell, len);
+    }
+    let reach = reach.min(WINDOW);
+    (line - reach, 2 * reach)
+}
+
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = if unsized_ask && !tails() {
-        root_window(address, end)
+        let (start, len) = root_window(address, end);
+        if reach > 0 && address.saturating_add(reach) > start.saturating_add(len) {
+            ask_window(address, end, true, reach, window())
+        } else {
+            (start, len)
+        }
     } else {
-        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+        ask_window(address, end, unsized_ask, reach, window())
     };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
@@ -6103,6 +6150,22 @@ mod window_tests {
         assert_eq!(root_extent(cell, WINDOW, cell + (12 << 20) + 1, most), (cell, 16 << 20));
         assert_eq!(root_extent(cell, WINDOW, cell + (1 << 30), most), (cell, most));
         assert_eq!(root_extent(cell, 2 * WINDOW, cell + WINDOW, most), (cell, 2 * WINDOW));
+    }
+
+    /// Near a 4 MiB cell boundary, `ask_window` bridges the line when the cell
+    /// holds less than `reach` bytes past `address`, and stays on the cell
+    /// otherwise or when `reach == 0`.
+    #[test]
+    fn ask_window_bridges_near_cell_boundary() {
+        use super::ask_window;
+        let cell = 0x7000_0000_0000u64;
+        let line = cell + WINDOW;
+        let reach = 256 << 10;
+        assert_eq!(ask_window(cell + 0x1000, cell + 0x1001, true, reach, WINDOW), (cell, WINDOW));
+        assert_eq!(ask_window(line - reach, line - reach + 1, true, reach, WINDOW), (cell, WINDOW));
+        assert_eq!(ask_window(line - 0x1000, line - 0x0fff, true, reach, WINDOW), (line - reach, 2 * reach));
+        assert_eq!(ask_window(line - 0x1000, line - 0x0fff, true, 0, WINDOW), (cell, WINDOW));
+        assert_eq!(ask_window(line - 0x1000, line - 0x0fff, false, reach, 256 << 10), (line - reach, reach));
     }
 
     /// The reach of committed memory stops where the commitment does.
