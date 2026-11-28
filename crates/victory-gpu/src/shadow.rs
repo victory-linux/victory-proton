@@ -128,8 +128,12 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
-    /// Whether something was put into `dirty` since it was last taken.
+    /// Whether `self_ref` is queued in [`CARD_DIRTY`] (or being pushed) because
+    /// offsets were added to `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// Weak back-reference for O(dirty) enqueueing into [`CARD_DIRTY`]; set
+    /// once by [`register_carded`].
+    self_ref: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -313,6 +317,29 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Copies in [`CARDED`] whose `dirty` ranges changed since the last
+/// [`card_dirty`] drain. Enqueued once per clean -> dirty transition
+/// ([`Shadow::card_changed_runs`]), so [`card_dirty`] is O(dirty) instead of
+/// scanning every carded copy on every submission.
+static CARD_DIRTY: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Records a newly created carded copy in [`CARDED`] and arms its [`Card::self_ref`]
+/// back-reference for [`CARD_DIRTY`]. Prunes dead entries from [`CARDED`]
+/// periodically so it cannot grow unboundedly.
+fn register_carded(shadow: &Arc<Shadow>) {
+    let weak = Arc::downgrade(shadow);
+    if let Some(card) = &shadow.card {
+        let _ = card.self_ref.set(weak.clone());
+        if card.touched.load(Ordering::Acquire) {
+            CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+        }
+    }
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if carded.len() >= 256 && carded.len().is_multiple_of(256) {
+        carded.retain(|w| w.strong_count() > 0);
+    }
+    carded.push(weak);
+}
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -333,7 +360,10 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.retain(|w| w.strong_count() > 0);
+    out[7] = carded.len() as u64;
+    drop(carded);
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -622,33 +652,42 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    let queued = {
+        let mut pending = CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *pending)
+    };
+    let mut out = Vec::with_capacity(queued.len());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
+    for weak in queued {
         let Some(shadow) = weak.upgrade() else {
-            return false;
+            continue;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
-            .unwrap_or_default();
+        let Some(c) = shadow.card.as_ref() else {
+            continue;
+        };
+        // Lock `c.dirty` before clearing `c.touched`: any concurrent writer
+        // that enters `c.dirty` before us has its ranges taken here; any writer
+        // that enters after us sees `touched == false` and re-enqueues `self_ref`
+        // into the fresh `CARD_DIRTY` for the next submission. Never nests
+        // `CARD_DIRTY` and `c.dirty`.
+        let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if !c.touched.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        let ranges = joined(std::mem::take(&mut *dirty));
+        if relay() {
+            let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+            sent.forget(fetched);
+            sent.note_joined(sent_as, ranges.clone());
+        }
+        drop(dirty);
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
-        true
-    });
+    }
     out
 }
 
@@ -4426,8 +4465,13 @@ impl Shadow {
                 _ => dirty.push((from, to)),
             }
         }
-        // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        // Under `dirty`'s lock: if this is the clean -> dirty transition,
+        // enqueue after releasing `dirty` (never nesting `dirty` and `CARD_DIRTY`).
+        let enqueue = !card.touched.swap(true, Ordering::AcqRel);
+        drop(dirty);
+        if enqueue && let Some(weak) = card.self_ref.get() {
+            CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+        }
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4726,6 +4770,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                self_ref: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -4882,7 +4927,8 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-                touched: Default::default(),
+            touched: Default::default(),
+            self_ref: std::sync::OnceLock::new(),
             size: len as u64,
         });
         Some(shadow)
@@ -5304,7 +5350,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
-                touched: Default::default(),
+                    touched: Default::default(),
+                    self_ref: std::sync::OnceLock::new(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5330,7 +5377,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            register_carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5534,10 +5581,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        self_ref: std::sync::OnceLock::new(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    register_carded(&shadow);
     Some(shadow)
 }
 
@@ -5748,6 +5796,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                self_ref: std::sync::OnceLock::new(),
                 size: len,
             };
             (on_card, Some(card))
@@ -5766,7 +5815,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        register_carded(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
@@ -6175,5 +6224,95 @@ impl Drop for Plain {
         // SAFETY: our own allocation, which nothing maps any more (the copy
         // holding it is gone).
         unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod card_dirty_worklist_tests {
+    use super::*;
+
+    /// `card_dirty()` visits only dirtied copies, coalesces repeated writes
+    /// into one queue entry, never drops re-dirtying across drains, and ignores
+    /// dead weak refs.
+    #[test]
+    fn card_dirty_worklist_tracks_and_drains_without_losing_writes() {
+        // Drain any leftover entries from other tests in this process.
+        let _ = card_dirty(1);
+
+        let mut buf_a = vec![0u8; PIECE];
+        let mut buf_b = vec![0u8; PIECE];
+        let a = Shadow::unbacked(0x7000_0000, buf_a.as_mut_ptr(), PIECE as u64, true);
+        let b = Shadow::unbacked(0x7001_0000, buf_b.as_mut_ptr(), PIECE as u64, true);
+        register_carded(&a);
+        register_carded(&b);
+        // Dead weak ref in the queue must be skipped harmlessly.
+        CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Weak::new());
+
+        // Neither copy dirtied -> empty result.
+        assert!(card_dirty(2).is_empty());
+
+        // Multiple writes to `a` enqueue once and merge; `b` is untouched.
+        a.card_changed(0, 64);
+        a.card_changed(64, 128);
+        a.card_changed(256, 512);
+        assert_eq!(CARD_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+
+        let got = card_dirty(3);
+        assert_eq!(got.len(), 1);
+        assert!(Arc::ptr_eq(&got[0].0, &a));
+        assert_eq!(got[0].1, vec![(0, 128), (256, 512)]);
+
+        // Draining again returns nothing until another write happens.
+        assert!(card_dirty(4).is_empty());
+
+        // Re-dirtying after drain re-enqueues cleanly.
+        b.card_changed(16, 48);
+        a.card_changed(1024, 2048);
+        let got = card_dirty(5);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().any(|(s, r)| Arc::ptr_eq(s, &b) && r == &[(16, 48)]));
+        assert!(got.iter().any(|(s, r)| Arc::ptr_eq(s, &a) && r == &[(1024, 2048)]));
+
+        // Concurrent producers dirtying non-overlapping ranges while the consumer
+        // drains continuously: every single byte range must be observed.
+        let mut buf_c = vec![0u8; PIECE];
+        let c = Shadow::unbacked(0x7002_0000, buf_c.as_mut_ptr(), PIECE as u64, true);
+        register_carded(&c);
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 256;
+        let mut seen = vec![false; THREADS * PER_THREAD];
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let c = c.clone();
+                s.spawn(move || {
+                    for i in 0..PER_THREAD {
+                        let off = (t * PER_THREAD + i) * 16;
+                        c.card_changed(off, off + 16);
+                    }
+                });
+            }
+            for step in 0..2000u64 {
+                for (sh, ranges) in card_dirty(10 + step) {
+                    if Arc::ptr_eq(&sh, &c) {
+                        for (from, to) in ranges {
+                            for off in (from..to).step_by(16) {
+                                seen[off / 16] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        // Final drain after all producers joined: zero lost writes.
+        for (sh, ranges) in card_dirty(9999) {
+            if Arc::ptr_eq(&sh, &c) {
+                for (from, to) in ranges {
+                    for off in (from..to).step_by(16) {
+                        seen[off / 16] = true;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&x| x), "lost dirty range(s) under concurrent drain");
     }
 }
