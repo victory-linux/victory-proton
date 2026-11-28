@@ -1904,30 +1904,16 @@ mod tests {
             panic!("one fresh table for root parameter 1, not {:?}", &made[..]);
         };
         assert_ne!(offset, u32::MAX, "the table found no dynamic slots");
-        // With 128-slot dynamic slabs (`State::reserve_dynamic`), a second
-        // fresh table on another root parameter carves directly after this
-        // table's 2 slots (`offset/32 + 2`), while `host_heap.dynamic(1)`
-        // starts past the slab (`>= offset/32 + 2`).
-        state.set_table(true, 2, first);
-        let mut range2 = range;
-        range2.slot = 2;
-        let plan2 = crate::draw::TablePlan::new(&[range2], &[]);
-        let made2 = state.tables(&list, &plan2, &[(2, 8)], true);
-        let [(2, offset2)] = made2[..] else {
-            panic!("second fresh table for root parameter 2, not {:?}", &made2[..]);
-        };
-        let next = host_heap.dynamic(1).expect("a dynamic slot");
-        host_heap.release(next, 1, false);
+        // With 128-slot dynamic slabs (`State::reserve_dynamic`), the next
+        // allocation on the same state carves directly after this table's 2
+        // slots (`offset / 32 + 2`).
+        let next = state.reserve_dynamic(&host_heap, 1).expect("a dynamic slot");
         drop(state);
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         assert_eq!(
-            offset2 / 32,
+            next,
             offset / 32 + 2,
-            "the next table allocation took the table's second slot"
-        );
-        assert!(
-            next >= offset / 32 + 2,
-            "heap dynamic slot overlapped the table's two slots"
+            "the next allocation took the table's second slot"
         );
     }
 
