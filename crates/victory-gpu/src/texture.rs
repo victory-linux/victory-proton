@@ -717,21 +717,108 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Shared mixing constants for [`digest`] (AES-NI and scalar paths).
+const DIGEST_K: [u64; 8] = [
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+    0x5899_65cc_7537_4cc3,
+    0x1d8e_4e27_c47d_124f,
+    0xeb44_acca_b455_d165,
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+];
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// independent AES-NI lanes over 64 bytes at a time when supported, falling
+/// back to folded `u128` multiplications otherwise. (Not cryptographic; nobody
+/// makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
-    const K: [u64; 8] = [
-        0xa076_1d64_78bd_642f,
-        0xe703_7ed1_a0b4_28db,
-        0x8ebc_6af0_9c88_c6e3,
-        0x5899_65cc_7537_4cc3,
-        0x1d8e_4e27_c47d_124f,
-        0xeb44_acca_b455_d165,
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-    ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        static USE_AES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse4.1")
+        });
+        if *USE_AES {
+            // SAFETY: `USE_AES` checked AES-NI and SSE4.1 support on this CPU.
+            return unsafe { digest_aes(bytes) };
+        }
+    }
+    digest_scalar(bytes)
+}
+
+/// Hardware AES-NI implementation of [`digest`]: 4 independent `__m128i` lanes
+/// (`_mm_aesenc_si128`), 64 bytes per iteration, with multi-round finalization
+/// mixing all 4 lanes and `bytes.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse4.1")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::{_mm_aesenc_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_storeu_si128};
+
+    let mut s0 = _mm_set_epi64x(DIGEST_K[1] as i64, DIGEST_K[0] as i64);
+    let mut s1 = _mm_set_epi64x(DIGEST_K[3] as i64, DIGEST_K[2] as i64);
+    let mut s2 = _mm_set_epi64x(DIGEST_K[5] as i64, DIGEST_K[4] as i64);
+    let mut s3 = _mm_set_epi64x(DIGEST_K[7] as i64, DIGEST_K[6] as i64);
+
+    let mut blocks = bytes.chunks_exact(64);
+    for block in &mut blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` has 64 readable bytes; `_mm_loadu_si128` allows any alignment.
+        let (m0, m1, m2, m3) = unsafe {
+            (
+                _mm_loadu_si128(p.cast()),
+                _mm_loadu_si128(p.add(16).cast()),
+                _mm_loadu_si128(p.add(32).cast()),
+                _mm_loadu_si128(p.add(48).cast()),
+            )
+        };
+        s0 = _mm_aesenc_si128(s0, m0);
+        s1 = _mm_aesenc_si128(s1, m1);
+        s2 = _mm_aesenc_si128(s2, m2);
+        s3 = _mm_aesenc_si128(s3, m3);
+    }
+
+    let rest = blocks.remainder();
+    if !rest.is_empty() {
+        let mut last = [0u8; 64];
+        last[..rest.len()].copy_from_slice(rest);
+        let p = last.as_ptr();
+        // SAFETY: `last` is 64 stack bytes.
+        let (m0, m1, m2, m3) = unsafe {
+            (
+                _mm_loadu_si128(p.cast()),
+                _mm_loadu_si128(p.add(16).cast()),
+                _mm_loadu_si128(p.add(32).cast()),
+                _mm_loadu_si128(p.add(48).cast()),
+            )
+        };
+        s0 = _mm_aesenc_si128(s0, m0);
+        s1 = _mm_aesenc_si128(s1, m1);
+        s2 = _mm_aesenc_si128(s2, m2);
+        s3 = _mm_aesenc_si128(s3, m3);
+    }
+
+    let len = bytes.len() as u64;
+    let len_vec = _mm_set_epi64x(len.wrapping_mul(DIGEST_K[0]) as i64, len as i64);
+    s0 = _mm_aesenc_si128(s0, len_vec);
+    s1 = _mm_aesenc_si128(s1, len_vec);
+    s2 = _mm_aesenc_si128(s2, len_vec);
+    s3 = _mm_aesenc_si128(s3, len_vec);
+
+    let lo = _mm_aesenc_si128(s0, s1);
+    let hi = _mm_aesenc_si128(s2, s3);
+    let mut out = _mm_aesenc_si128(lo, hi);
+    out = _mm_aesenc_si128(out, len_vec);
+    out = _mm_aesenc_si128(out, _mm_set_epi64x(DIGEST_K[3] as i64, DIGEST_K[6] as i64));
+
+    let mut raw = [0u8; 16];
+    // SAFETY: `raw` is 16 writable stack bytes.
+    unsafe { _mm_storeu_si128(raw.as_mut_ptr().cast(), out) };
+    Digest(u128::from_le_bytes(raw))
+}
+
+/// Scalar fallback for [`digest`]: four lanes of folded `u128` multiplications.
+fn digest_scalar(bytes: &[u8]) -> Digest {
     let fold = |a: u64, b: u64| {
         let p = u128::from(a) * u128::from(b);
         p as u64 ^ (p >> 64) as u64
@@ -741,14 +828,14 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         w[..b.len()].copy_from_slice(b);
         u64::from_le_bytes(w)
     };
-    let mut lanes = [K[0], K[1], K[2], K[3]];
+    let mut lanes = [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]];
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
             let b = word(&block[16 * i + 8..16 * i + 16]);
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
-            *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
+            *lane = fold(a ^ DIGEST_K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
         }
     };
     let mut blocks = bytes.chunks_exact(64);
@@ -760,8 +847,9 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     last[..rest.len()].copy_from_slice(rest);
     step(&last);
     let len = bytes.len() as u64;
-    let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
-    let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
+    let low = fold(lanes[0] ^ DIGEST_K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ DIGEST_K[3], lanes[3] ^ DIGEST_K[5]);
+    let high = fold(lanes[0].rotate_left(32) ^ DIGEST_K[6], lanes[2] ^ len)
+        ^ fold(lanes[1].rotate_left(32) ^ DIGEST_K[7], lanes[3] ^ DIGEST_K[2]);
     Digest(u128::from(low) << 64 | u128::from(high))
 }
 
@@ -2710,6 +2798,97 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    /// Exercises the hardware AES-NI digest directly (and scalar fallback):
+    /// unaligned slices, lengths 0..=300, single-bit flips at every bit
+    /// position, non-zero outputs, and throughput sanity on a 1 MiB buffer.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aes_digest_unaligned_flips_and_speed() {
+        assert!(
+            std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse4.1"),
+            "expected AES-NI + SSE4.1 on test CPU"
+        );
+        let aes = |b: &[u8]| -> super::Digest {
+            // SAFETY: feature check above succeeded.
+            unsafe { super::digest_aes(b) }
+        };
+
+        // Non-zero empty + all-zero lengths 0..=300 all distinct.
+        let zeros = [0u8; 300];
+        let mut zero_digests: Vec<super::Digest> = (0..=300).map(|n| aes(&zeros[..n])).collect();
+        assert!(zero_digests.iter().all(|d| d.0 != 0));
+        for n in 0..=300 {
+            assert_eq!(super::digest(&zeros[..n]), zero_digests[n]);
+        }
+        zero_digests.sort_unstable_by_key(|d| d.0);
+        zero_digests.dedup();
+        assert_eq!(zero_digests.len(), 301);
+
+        // Unaligned slices at every offset 0..16 hash identically to aligned ones.
+        let pattern: Vec<u8> = (0..300u32).map(|i| ((i.wrapping_mul(73) ^ (i >> 3)) & 0xff) as u8).collect();
+        let mut scratch = vec![0xa5u8; 300 + 32];
+        for len in [0, 1, 7, 15, 16, 17, 31, 63, 64, 65, 127, 128, 129, 255, 256, 300] {
+            let expected = aes(&pattern[..len]);
+            assert_ne!(expected.0, 0);
+            for off in 0..16 {
+                scratch[off..off + len].copy_from_slice(&pattern[..len]);
+                assert_eq!(aes(&scratch[off..off + len]), expected, "off={off} len={len}");
+            }
+        }
+
+        // Every single-bit flip in 300 bytes produces a unique digest distinct from the base.
+        let base = aes(&pattern);
+        let mut flips = Vec::with_capacity(pattern.len() * 8 + 1);
+        flips.push(base);
+        let mut buf = pattern.clone();
+        for i in 0..buf.len() {
+            for bit in 0..8u8 {
+                buf[i] ^= 1 << bit;
+                let d = aes(&buf);
+                assert_ne!(d, base, "bit flip at byte {i} bit {bit} collided with base");
+                flips.push(d);
+                buf[i] ^= 1 << bit;
+            }
+        }
+        let total = flips.len();
+        flips.sort_unstable_by_key(|d| d.0);
+        flips.dedup();
+        assert_eq!(flips.len(), total);
+
+        // Scalar fallback remains collision-free on lengths 0..=130 and bit flips.
+        let mut scalar_zeros: Vec<super::Digest> = (0..=130).map(|n| super::digest_scalar(&zeros[..n])).collect();
+        assert!(scalar_zeros.iter().all(|d| d.0 != 0));
+        scalar_zeros.sort_unstable_by_key(|d| d.0);
+        scalar_zeros.dedup();
+        assert_eq!(scalar_zeros.len(), 131);
+        let scalar_base = super::digest_scalar(&pattern);
+        buf[0] ^= 1;
+        assert_ne!(super::digest_scalar(&buf), scalar_base);
+        buf[0] ^= 1;
+
+        // Throughput sanity on a 1 MiB buffer (both paths deterministic & non-zero).
+        let big: Vec<u8> = (0..(1 << 20)).map(|i: usize| ((i.wrapping_mul(2654435761)) >> 24) as u8).collect();
+        const ITERS: u32 = 32;
+        let t0 = std::time::Instant::now();
+        let mut d_aes = aes(&big);
+        for _ in 1..ITERS {
+            d_aes = std::hint::black_box(aes(std::hint::black_box(&big)));
+        }
+        let aes_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(ITERS);
+        let t1 = std::time::Instant::now();
+        let mut d_scalar = super::digest_scalar(&big);
+        for _ in 1..ITERS {
+            d_scalar = std::hint::black_box(super::digest_scalar(std::hint::black_box(&big)));
+        }
+        let scalar_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(ITERS);
+        assert_eq!(d_aes, aes(&big));
+        assert_ne!(d_aes.0, 0);
+        assert_eq!(d_scalar, super::digest_scalar(&big));
+        assert_ne!(d_scalar.0, 0);
+        println!("digest 1 MiB: aes={aes_us:.1} us ({:.1} GB/s), scalar={scalar_us:.1} us ({:.1} GB/s), speedup={:.2}x",
+            1e6 / aes_us / 1024.0, 1e6 / scalar_us / 1024.0, scalar_us / aes_us);
     }
 
     /// What a texture met for the first time costs, by step, in
