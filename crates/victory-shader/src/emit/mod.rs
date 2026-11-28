@@ -159,21 +159,14 @@ pub fn loop_limit() -> u32 {
 
 /// The iteration count after which a loop that walks a ray-tracing
 /// structure is left (`lower.rs` `walks`), unless `VICTORY_SHADER_LOOP_LIMIT`
-/// sets every limit: `VICTORY_WALK_LIMIT` (diagnostics builds), else
-/// [`DEFAULT_WALK_LIMIT`]. Part of the translation.
+/// sets every limit: `VICTORY_WALK_LIMIT` (decimal or `0x` hex, at least 1),
+/// else [`DEFAULT_WALK_LIMIT`]. Part of the translation: the shader cache
+/// keys on it.
 pub const DEFAULT_WALK_LIMIT: u32 = 1 << 10;
 
 pub fn walk_limit() -> u32 {
-    static LIMIT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-        let asked = cfg!(feature = "diagnostics")
-            .then(|| {
-                std::env::var("VICTORY_WALK_LIMIT")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-            })
-            .flatten();
-        asked.filter(|&n| n > 0).unwrap_or(DEFAULT_WALK_LIMIT)
-    });
+    static LIMIT: std::sync::LazyLock<u32> =
+        std::sync::LazyLock::new(|| parse_walk_limit(std::env::var("VICTORY_WALK_LIMIT").ok().as_deref()));
     *LIMIT
 }
 
@@ -218,6 +211,22 @@ pub fn group_sync() -> u8 {
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether a load by address in a program that walks the title's structures
+/// takes the copy an earlier load of the same 64 KiB page found, without a
+/// look in the directory of its own (`lower.rs` `memory_near_lookup`;
+/// `VICTORY_MEMORY_NEAR=0`: every load looks). The same bytes are read
+/// either way: the switch is for measuring what the looks cost. Part of the
+/// translation: the shader cache keys on it.
+pub fn memory_near() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_MEMORY_NEAR.get() {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"));
+    *ON
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -369,6 +378,21 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     match parsed {
         Some(n) if n > 0 => n,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+/// `VICTORY_WALK_LIMIT`'s value; [`DEFAULT_WALK_LIMIT`] when it is unset,
+/// unreadable or 0. Pure, for testing.
+fn parse_walk_limit(value: Option<&str>) -> u32 {
+    let parsed = value
+        .map(str::trim)
+        .and_then(|v| match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        });
+    match parsed {
+        Some(n) if n > 0 => n,
+        _ => DEFAULT_WALK_LIMIT,
     }
 }
 

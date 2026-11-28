@@ -45,12 +45,23 @@ enum NodeAt {
     /// At this byte of a raw buffer of the host.
     Buffer { handle: V, byte: V },
     /// In title memory: the raw view of the host copy holding the node's
-    /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
-    /// the node's address, for the second half of a 128-byte node,
-    /// whether there is a copy, and the heap slot of the copy's view.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V, slot: V },
+    /// first 64 bytes (none until compute waterfalling binds a uniform view
+    /// per copy), the node's byte in it ([`Lower::bvh_memory`]), the node's
+    /// address, whether there is a copy, and the heap slot of the copy's view.
+    Memory { handle: Option<V>, byte: V, low: V, high: V, mapped: V, slot: V },
 }
 
+/// Result of [`Lower::bvh_memory`]: the heap slot, byte offset, mapped flag,
+/// optional view handle (omitted when compute waterfalling binds a uniform
+/// handle per copy), and `(page, start)` when top-level directory sharing is
+/// active.
+struct BvhMem {
+    handle: Option<V>,
+    byte: V,
+    mapped: V,
+    slot: V,
+    look: Option<(V, V)>,
+}
 /// The ray operands, as floats.
 struct Ray {
     extent: V,
@@ -134,8 +145,9 @@ impl<'a> Lower<'a> {
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
         };
-        let c = self.cur;
-        let at = match nodes {
+        // Validate operands and static descriptors before entering any guard
+        // block so early errors never leave a block unterminated.
+        let resource_at = match nodes {
             BvhNodes::Resource => {
                 let src = self
                     .descriptors
@@ -144,11 +156,16 @@ impl<'a> Lower<'a> {
                     .ok_or("an untracked ray-tracing structure")?;
                 let handle = self.handle(site, src, false, (11, 0))?;
                 // (pointer >> 3) << 6 from the buffer's start.
+                let c = self.cur;
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                Some(NodeAt::Buffer { handle, byte })
             }
+            BvhNodes::Memory { .. } => None,
+        };
+        let mem_words = match nodes {
+            BvhNodes::Resource => None,
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
                     return Err("a ray-tracing structure descriptor not in SGPRs");
@@ -160,19 +177,7 @@ impl<'a> Lower<'a> {
                         .ok_or("an unread operand")?;
                     *w = self.i32_of(v)?;
                 }
-                let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                // One look for the node's copy, before the branches: a
-                // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard);
-                NodeAt::Memory {
-                    slot,
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
-                }
+                Some(words)
             }
         };
         // A walk past its limit ([`Lower::walk_over`]): the test is not
@@ -202,13 +207,40 @@ impl<'a> Lower<'a> {
             }
         };
         let gate = self.begin_guarded(gate_on);
+        // Compute the node address and directory lookup inside the guard so
+        // inactive lanes and lanes past `walk_limit` skip directory loads and
+        // fault branches.
+        let mut bvh_look = None;
+        let mut at = match (resource_at, mem_words) {
+            (Some(buf), None) => buf,
+            (None, Some(words)) => {
+                let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                // One look for the node's copy, before the node-kind branches:
+                // a node is 64 bytes on 64, so its first half lies in one
+                // 64 KiB page whatever its kind. Only pixel shaders need a
+                // per-lane handle here; compute waterfalling binds a uniform
+                // handle per copy below.
+                let mem = self.bvh_memory(low, high, true, self.s.pixel);
+                bvh_look = mem
+                    .look
+                    .map(|(page, start)| (low, high, page, mem.slot, start, mem.mapped, mem.handle));
+                NodeAt::Memory {
+                    slot: mem.slot,
+                    handle: mem.handle,
+                    byte: mem.byte,
+                    low,
+                    high,
+                    mapped: mem.mapped,
+                }
+            }
+            _ => unreachable!(),
+        };
         // Lanes whose nodes are in one copy go together, once per copy, as
         // the console's own waterfalls do: with the copy's view known to be
         // the wave's, the host reads its descriptor once for all the node's
         // loads. Given the view per lane, it read the descriptor again
         // around every load, in a loop of its own each (most of a trace's
         // time on the card); the nodes of a structure are mostly in one copy.
-        let mut at = at;
         // (Not in pixel shaders: helper lanes may take no part in wave
         // operations; see [`Lower::memory_waterfall`].)
         // The loop holds the test: each round the lanes still in it whose
@@ -228,7 +260,7 @@ impl<'a> Lower<'a> {
             let handle = self.bvh_handle(first, false);
             at = NodeAt::Memory {
                 slot: first,
-                handle,
+                handle: Some(handle),
                 byte,
                 low,
                 high,
@@ -291,18 +323,30 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(latch, Term::CondBr(mine, exit, header));
             self.cur = exit;
         }
-        let results = self.end_guarded(gate, &results);
-        for (k, &r) in results.iter().enumerate() {
+        if let Some((_, _, page, slot, start, mapped, _)) = bvh_look {
+            let (zero, no) = (self.s.m.i32(0), self.s.m.bool(false));
+            results.extend([(page, zero), (slot, zero), (start, zero), (mapped, no)]);
+        }
+        let out = self.end_guarded(gate, &results);
+        if let Some((low, high, _, _, _, _, handle)) = bvh_look {
+            // Join completed back at top level of `self.cur_ir`: safe to
+            // record for subsequent loads in dominated blocks (`there` is
+            // false on the skipped path).
+            let view = if gate.is_none() { handle } else { None };
+            self.record_look((low, high), out[4], out[5], out[6], out[7], view);
+        }
+        for (k, &r) in out[..4].iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
     }
 
-    /// Title memory at `low`/`high` for a node's bytes: the raw view of the
-    /// host copy holding the address and the byte in that view
-    /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
-    /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, V) {
+    /// Title memory at `low`/`high` for a node's bytes: the heap slot and byte
+    /// offset of the host copy holding the address (plus a view handle only
+    /// when `need_handle` is set, avoiding an unused nonuniform handle when
+    /// compute waterfalling binds a uniform handle per copy). Every caller
+    /// runs inside the active guard (`guard = None`).
+    fn bvh_memory(&mut self, low: V, high: V, top: bool, need_handle: bool) -> BvhMem {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -310,7 +354,7 @@ impl<'a> Lower<'a> {
             // which is zeros.
             let c = self.cur;
             let slot = self.s.m.i32(slot);
-            let handle = self.s.heap_handle(c, slot, false, false, (11, 0));
+            let handle = need_handle.then(|| self.s.heap_handle(c, slot, false, false, (11, 0)));
             let (base_low, base_high) =
                 (self.s.m.i32(base as u32), self.s.m.i32((base >> 32) as u32));
             let at = self.s.m.bin(c, Bin::Sub, low, base_low);
@@ -319,12 +363,31 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside, slot);
+            return BvhMem {
+                handle,
+                byte: at,
+                mapped: inside,
+                slot,
+                look: None,
+            };
         }
-        let (slot, byte) = self.memory_slot(low, high, guard, false);
-        let mapped = self.page_there.expect("memory says");
-        let handle = self.memory_handle(slot);
-        (handle, byte, mapped, slot)
+        let page = self.memory_page(low, high);
+        let share = top && self.memory_shares();
+        let (slot, start, mapped) = if share {
+            self.memory_near_lookup(page, (low, high), None)
+        } else {
+            self.memory_entry(page, None, false)
+        };
+        self.page_there = Some(mapped);
+        let byte = self.memory_byte(start, low);
+        let handle = need_handle.then(|| self.bvh_handle(slot, true));
+        BvhMem {
+            handle,
+            byte,
+            mapped,
+            slot,
+            look: share.then_some((page, start)),
+        }
     }
 
     /// The view at heap slot `slot` of title memory ([`Lower::memory_handle_at`]).
@@ -363,15 +426,15 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(same_end, Term::Br(join));
         self.cur = look;
         let (next_low, next_high) = self.address_plus(low, high, 64);
-        let (_, next_byte, next_mapped, next_slot) = self.bvh_memory(next_low, next_high, None);
-        let next_handle = self.bvh_handle(next_slot, true);
+        let next = self.bvh_memory(next_low, next_high, false, true);
+        let next_mapped = next.mapped;
         let next = NodeAt::Memory {
             low: next_low,
             high: next_high,
-            byte: next_byte,
+            byte: next.byte,
             mapped: next_mapped,
-            handle: next_handle,
-            slot: next_slot,
+            handle: next.handle,
+            slot: next.slot,
         };
         let far_words = self.bvh_node_words(next, None, 0, 12);
         let look_end = self.cur;
@@ -394,7 +457,8 @@ impl<'a> Lower<'a> {
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let (handle, start_byte) = match at {
-            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+            NodeAt::Buffer { handle, byte } => (handle, byte),
+            NodeAt::Memory { handle, byte, .. } => (handle.expect("node view handle"), byte),
         };
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {

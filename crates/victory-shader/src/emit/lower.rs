@@ -295,6 +295,12 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// The looks in the directory of title memory that loads of a program
+    /// that walks have made so far ([`Lower::memory_near_lookup`]), in the
+    /// order they were lowered.
+    looks: Vec<Look>,
+    /// The IR blocks' immediate dominators, once a load asked for them.
+    idom: Option<Vec<usize>>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -420,6 +426,29 @@ struct Lower<'a> {
     /// Per IR block whose closing branch keeps a loop's limit: the loop's header, and the
     /// successor that leaves the loop ([`Self::find_forced_exits`]).
     forced_exits: HashMap<usize, (usize, usize)>,
+}
+
+/// One look in the directory of title memory ([`Lower::memory_near_lookup`]):
+/// what a later load of the same 64 KiB page needs in place of a look of
+/// its own (adapted from `fxceless/victory-fork` `f299fba1`).
+#[derive(Clone, Copy)]
+struct Look {
+    /// The IR block whose code made it (values live at top level of that
+    /// block, dominating every block it dominates).
+    ir: usize,
+    /// The address registers' values the load named, before its offset.
+    base: (V, V),
+    /// The page's number (clamped: its entry in the directory).
+    page: V,
+    /// The heap slot of the copy's view and the page's first byte in it.
+    slot: V,
+    start: V,
+    /// Whether the page has a copy.
+    there: V,
+    /// The host block `slot` and `start` are made in, and the handle of
+    /// the view at `slot` if that block has one (pixel shaders).
+    home: usize,
+    view: Option<V>,
 }
 
 /// Whether a loop jumped back to without a test stops at its iteration limit through an exit
@@ -1556,6 +1585,12 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`super::memory_near`], for its thread only.
+    pub(super) static TEST_MEMORY_NEAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -2237,6 +2272,8 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            looks: Vec::new(),
+            idom: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -3042,14 +3079,19 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
-                self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    self.inst(b, i)?;
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                     }
                     i = end;
                     continue;
                 }
+                if let Some(consumed) = self.memory_flat_run(b, i)? {
+                    i += consumed;
+                    continue;
+                }
+                self.inst(b, i)?;
                 i += 1;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
@@ -3787,9 +3829,19 @@ impl<'a> Lower<'a> {
     /// [`Self::memory`] up to the heap slot of the copy's view: the slot
     /// and the byte in the view. Goes on in another block.
     pub(super) fn memory_slot(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, guard, store);
+        self.page_there = Some(there);
+        let byte = self.memory_byte(start, lo);
+        (slot, byte)
+    }
+
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory.
+    pub(super) fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -3803,6 +3855,20 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Self::memory_page`]): the heap
+    /// slot of the view of the copy that holds it (the null view's without a
+    /// copy, and with `store` for a page that is not to be written), the
+    /// page's first byte in that view, and whether there is a copy. Leaves
+    /// the number of a page without one for the host, for lanes that run
+    /// (`guard`). Goes on in another block.
+    pub(super) fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -3859,7 +3925,7 @@ impl<'a> Lower<'a> {
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3868,10 +3934,367 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        let k64k = k(self, 0xFFFF);
+        (slot, start, there)
+    }
+
+    /// The byte offset in a host copy of the address whose low dword is `lo`,
+    /// for a 64 KiB page starting at `start` there.
+    pub(super) fn memory_byte(&mut self, start: V, lo: V) -> V {
+        let c = self.cur;
+        let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
-        let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (slot, byte)
+        self.s.m.bin(c, Bin::Add, start, within)
+    }
+
+    /// Whether this program's loads by address share their looks in the
+    /// directory (`VICTORY_MEMORY_NEAR`; not structure builders).
+    pub(super) fn memory_shares(&self) -> bool {
+        super::memory_near() && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// Records a top-level look in `self.cur` (dominating `self.cur_ir` and
+    /// every block it dominates) for later loads via [`Self::memory_near_lookup`].
+    pub(super) fn record_look(
+        &mut self,
+        base: (V, V),
+        page: V,
+        slot: V,
+        start: V,
+        there: V,
+        view: Option<V>,
+    ) {
+        self.looks.push(Look {
+            ir: self.cur_ir,
+            base,
+            page,
+            slot,
+            start,
+            there,
+            home: self.cur,
+            view,
+        });
+    }
+
+    /// Joins `(slot, start, there)` at `join` from an earlier look (`near`)
+    /// and a fresh directory lookup (`far`).
+    fn memory_joined(&mut self, join: usize, near: (usize, V, V, V), far: (usize, V, V, V)) -> (V, V, V) {
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let mut joined = |ty, a: V, b: V| {
+            let phi = self.s.m.phi(join, ty);
+            self.s.m.set_phi(phi, vec![(a, near.0), (b, far.0)]);
+            phi
+        };
+        (joined(i32t, near.1, far.1), joined(i32t, near.2, far.2), joined(i1t, near.3, far.3))
+    }
+
+    /// The earlier look (its place in `looks`) a read from `base` in the
+    /// block being lowered may take its page from: the first dominating look
+    /// from the same address registers inside the innermost loop, else the
+    /// latest dominating look.
+    fn look_before(&mut self, base: (V, V)) -> Option<usize> {
+        if self.looks.is_empty() {
+            return None;
+        }
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+        }
+        let idom = self.idom.as_ref().expect("made above");
+        let mut above = vec![self.cur_ir];
+        let mut d = self.cur_ir;
+        while !self.counters.contains_key(&d) && idom[d] != d && idom[d] != usize::MAX {
+            d = idom[d];
+            above.push(d);
+        }
+        let known = |l: &Look| above.contains(&l.ir);
+        self.looks
+            .iter()
+            .position(|l| known(l) && l.base == base)
+            .or_else(|| self.looks.iter().rposition(known))
+    }
+
+    /// Directory lookup for `page` that reuses a dominating [`Look`] when on
+    /// the same mapped 64 KiB page (`page == look.page && look.there`),
+    /// falling back to [`Self::memory_entry`] on another page or an unmapped
+    /// page (so fault notes are never lost).
+    pub(super) fn memory_near_lookup(&mut self, page: V, base: (V, V), guard: Option<V>) -> (V, V, V) {
+        let Some(earlier) = self.look_before(base) else {
+            return self.memory_entry(page, guard, false);
+        };
+        let look = self.looks[earlier];
+        let head = self.cur;
+        let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+        let near = self.s.m.bin(head, Bin::And, same, look.there);
+        let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(near, join, far));
+        self.cur = far;
+        let (slot, start, there) = self.memory_entry(page, guard, false);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = join;
+        self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
+    }
+
+    /// `n` dwords at `byte` of raw view `h`, read by one call.
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// Reads `n` dwords from title memory at `(lo, hi)` using
+    /// [`Self::memory_near_lookup`]. Compute shaders read through our fixed
+    /// [`Self::memory_waterfall`] loop; pixel shaders reuse `look.view`
+    /// directly as in `f299fba1`.
+    fn memory_near_words(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
+        let page = self.memory_page(lo, hi);
+        if !self.s.pixel {
+            let (slot, start, there) = self.memory_near_lookup(page, base, guard);
+            self.page_there = Some(there);
+            let byte = self.memory_byte(start, lo);
+            self.record_look(base, page, slot, start, there, None);
+            return self.memory_waterfall(slot, |l, h| l.memory_words(h, byte, n));
+        }
+        let Some(earlier) = self.look_before(base) else {
+            let (slot, start, there) = self.memory_entry(page, guard, false);
+            self.page_there = Some(there);
+            let view = self.memory_handle(slot);
+            let byte = self.memory_byte(start, lo);
+            self.record_look(base, page, slot, start, there, Some(view));
+            return self.memory_words(view, byte, n);
+        };
+        let look = self.looks[earlier];
+        let head = self.cur;
+        let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+        let near = self.s.m.bin(head, Bin::And, same, look.there);
+        let (short, far, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(near, short, far));
+        self.cur = short;
+        let view = match look.view {
+            Some(view) => view,
+            None if look.base == base => {
+                let view = self.memory_handle_in(look.home, look.slot, true);
+                self.looks[earlier].view = Some(view);
+                view
+            }
+            None => self.memory_handle_in(short, look.slot, true),
+        };
+        let byte = self.memory_byte(look.start, lo);
+        let near_words = self.memory_words(view, byte, n);
+        self.s.m.terminate(short, Term::Br(join));
+        self.cur = far;
+        let (slot, start, there) = self.memory_entry(page, guard, false);
+        let view = self.memory_handle(slot);
+        let byte = self.memory_byte(start, lo);
+        let far_words = self.memory_words(view, byte, n);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let words = near_words
+            .iter()
+            .zip(&far_words)
+            .map(|(&a, &b)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(a, short), (b, far_end)]);
+                phi
+            })
+            .collect();
+        let (slot, start, there) =
+            self.memory_joined(join, (short, look.slot, look.start, look.there), (far_end, slot, start, there));
+        self.page_there = Some(there);
+        self.record_look(base, page, slot, start, there, None);
+        words
+    }
+
+    /// Coalesces a consecutive run of `>= 2` same-base, same-guard compute
+    /// `global_load_dword{,x2,x3,x4}` instructions from `resource::MEMORY`
+    /// spanning `< 64 KiB` into one [`Self::memory_near_lookup`] + one fixed
+    /// [`Self::memory_waterfall`] on the common same-page path, with a rare
+    /// `crosses` guard for the second 64 KiB page when `span > 0`.
+    fn memory_flat_run(&mut self, b: usize, i: usize) -> Result<Option<usize>, Stop> {
+        if self.s.pixel || !self.memory_shares() {
+            return Ok(None);
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        let parse = |idx: usize| -> Option<(i32, u8, u8, (Value, Value))> {
+            if self.sections.get(&b).is_some_and(|s| s.contains_key(&idx))
+                || !self.scalar.get(&(b, idx)).is_some_and(|a| a.param == MEMORY)
+            {
+                return None;
+            }
+            let inst = &insts[idx];
+            let n = match inst.name().strip_prefix("global_load_")? {
+                "dword" => 1u8,
+                "dwordx2" => 2,
+                "dwordx3" => 3,
+                "dwordx4" => 4,
+                _ => return None,
+            };
+            let Fields::Flat {
+                dst: Some(Operand::Vector { reg: dst, .. }),
+                addr: Some(Operand::Vector { reg: areg, .. }),
+                saddr,
+                offset,
+                lds: false,
+                ..
+            } = &inst.fields
+            else {
+                return None;
+            };
+            if !matches!(saddr, None | Some(Operand::Scalar { code: NULL, .. })) {
+                return None;
+            }
+            let lo = inst.read(Reg::V(*areg))?;
+            let hi = inst.read(Reg::V(*areg + 1))?;
+            Some((i32::from(*offset), n, *dst, (lo, hi)))
+        };
+        let Some((off0, n0, dst0, base_vals)) = parse(i) else {
+            return Ok(None);
+        };
+        let guard_ir = self.x.st.guards[b][i];
+        let mut run = vec![(i, off0, n0, dst0)];
+        let (mut min_off, mut max_off) = (off0, off0);
+        for j in i + 1..insts.len() {
+            if self.x.st.guards[b][j] != guard_ir {
+                break;
+            }
+            let Some((off, n, dst, bv)) = parse(j) else {
+                break;
+            };
+            if bv != base_vals {
+                break;
+            }
+            let next_min = min_off.min(off);
+            let next_max = max_off.max(off);
+            if (next_max - next_min) >= 65536 {
+                break;
+            }
+            min_off = next_min;
+            max_off = next_max;
+            run.push((j, off, n, dst));
+        }
+        if run.len() < 2 {
+            return Ok(None);
+        }
+        let (Ok(base_lo), Ok(base_hi), Ok(guard)) = (
+            self.i32_of(base_vals.0),
+            self.i32_of(base_vals.1),
+            self.memory_guard(b, i),
+        ) else {
+            return Ok(None);
+        };
+        self.root_copy = None;
+        let base = (base_lo, base_hi);
+        let span = (max_off - min_off) as u32;
+        let (lo_min, hi_min) = self.address_plus(base.0, base.1, min_off);
+        let page0 = self.memory_page(lo_min, hi_min);
+        let (slot0, start0, there0) = self.memory_near_lookup(page0, base, guard);
+        self.page_there = Some(there0);
+        self.record_look(base, page0, slot0, start0, there0, None);
+        let c = self.cur;
+        let (k64k, page_size) = (self.s.m.i32(0xFFFF), self.s.m.i32(65536));
+        let within_min = self.s.m.bin(c, Bin::And, lo_min, k64k);
+        let byte0 = self.s.m.bin(c, Bin::Add, start0, within_min);
+        let mut plan: Vec<(usize, u32, u8, u8, V, Option<V>)> = Vec::with_capacity(run.len());
+        for &(idx, off, n, dst) in &run {
+            let delta = (off - min_off) as u32;
+            if delta == 0 {
+                plan.push((idx, 0, n, dst, byte0, None));
+            } else {
+                let dk = self.s.m.i32(delta);
+                let w = self.s.m.bin(c, Bin::Add, within_min, dk);
+                let in_p0 = self.s.m.cmp(c, pred::IULT, w, page_size);
+                let at = self.s.m.bin(c, Bin::Add, start0, w);
+                let byte = self.s.m.select(c, in_p0, at, byte0);
+                plan.push((idx, delta, n, dst, byte, Some(w)));
+            }
+        }
+        let mut vals = self.memory_waterfall(slot0, |l, h| {
+            let mut out = Vec::new();
+            for &(_, _, n, _, byte, _) in &plan {
+                out.extend(l.memory_words(h, byte, n));
+            }
+            out
+        });
+        if span > 0 {
+            let c = self.cur;
+            let span_k = self.s.m.i32(span);
+            let end_in = self.s.m.bin(c, Bin::Add, within_min, span_k);
+            let crosses = self.s.m.cmp(c, pred::IUGE, end_in, page_size);
+            let fix_guard = match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, crosses, g),
+                None => crosses,
+            };
+            let fix = self.begin_guarded(Some(fix_guard));
+            let (lo1, hi1) = self.address_plus(lo_min, hi_min, 65536);
+            let page1 = self.memory_page(lo1, hi1);
+            let (slot1, start1, _) = self.memory_entry(page1, None, false);
+            let c = self.cur;
+            let mut fix_items: Vec<(usize, u8, V, V)> = Vec::new();
+            let mut off_word = 0usize;
+            for &(_, delta, n, _, _, w) in &plan {
+                if delta > 0 {
+                    let w = w.expect("delta > 0");
+                    let in_p1 = self.s.m.cmp(c, pred::IUGE, w, page_size);
+                    let w1 = self.s.m.bin(c, Bin::Sub, w, page_size);
+                    let at1 = self.s.m.bin(c, Bin::Add, start1, w1);
+                    let byte1 = self.s.m.select(c, in_p1, at1, start1);
+                    fix_items.push((off_word, n, in_p1, byte1));
+                }
+                off_word += usize::from(n);
+            }
+            let vals1 = self.memory_waterfall(slot1, |l, h| {
+                let mut out = Vec::new();
+                for &(_, n, _, byte1) in &fix_items {
+                    out.extend(l.memory_words(h, byte1, n));
+                }
+                out
+            });
+            let c = self.cur;
+            let mut pairs = Vec::with_capacity(vals1.len());
+            let mut pos1 = 0usize;
+            for &(word_base, n, in_p1, _) in &fix_items {
+                for k in 0..usize::from(n) {
+                    let old = vals[word_base + k];
+                    let picked = self.s.m.select(c, in_p1, vals1[pos1 + k], old);
+                    pairs.push((picked, old));
+                }
+                pos1 += usize::from(n);
+            }
+            let merged = self.end_guarded(fix, &pairs);
+            let mut pos1 = 0usize;
+            for &(word_base, n, _, _) in &fix_items {
+                for k in 0..usize::from(n) {
+                    vals[word_base + k] = merged[pos1 + k];
+                }
+                pos1 += usize::from(n);
+            }
+        }
+        let mut pos = 0usize;
+        for &(idx, _, n, dst, _, _) in &plan {
+            let inst = &self.x.p.blocks[b].insts[idx];
+            for k in 0..n {
+                self.write(inst, Reg::V(dst + k), vals[pos], guard);
+                pos += 1;
+            }
+        }
+        Ok(Some(run.len()))
     }
 
     /// The raw view at heap slot `slot` of [`Self::memory_slot`].
@@ -3928,10 +4351,15 @@ impl<'a> Lower<'a> {
     /// [`Self::memory_handle`]; `nonuniform`: lanes may name other slots
     /// (a slot the wave shares, from `WaveReadLaneFirst`, is not).
     pub(super) fn memory_handle_at(&mut self, slot: V, nonuniform: bool) -> V {
+        self.memory_handle_in(self.cur, slot, nonuniform)
+    }
+
+    /// [`Self::memory_handle_at`], emitted into `block`.
+    fn memory_handle_in(&mut self, block: usize, slot: V, nonuniform: bool) -> V {
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        self.s.heap_handle(self.cur, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
+        self.s.heap_handle(block, slot, false, nonuniform, (11 | 0x1000 | coherent, 0))
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -4015,8 +4443,8 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
-        let (lo, hi) = (word(self, 0)?, word(self, 1)?);
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let base = (word(self, 0)?, word(self, 1)?);
+        let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
         let guard = self.memory_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -4034,25 +4462,12 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (slot, byte) = self.memory_slot(lo, hi, guard, false);
-            let xs = self.memory_waterfall(slot, |l, h| {
-                let c = l.cur;
-                let mask = l.s.m.i8((1u8 << n) - 1);
-                let r = l.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    res,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                (0..n)
-                    .map(|k| {
-                        let x = l.s.m.extract(c, r, u32::from(k));
-                        l.as_int(x)
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let xs = if self.memory_shares() {
+                self.memory_near_words(lo, hi, base, guard, n)
+            } else {
+                let (slot, byte) = self.memory_slot(lo, hi, guard, false);
+                self.memory_waterfall(slot, |l, h| l.memory_words(h, byte, n))
+            };
             for (k, x) in xs.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
