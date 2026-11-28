@@ -394,7 +394,7 @@ impl Module {
     /// are counted.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (cfg!(test) || census::enabled())
         {
             self.tags.insert(i, tag);
         }
@@ -909,6 +909,217 @@ impl Module {
         w.exit();
         w.finish()
     }
+
+    /// Test-only inspection of the finished (post-opt) DXIL module: exact call
+    /// counts, guard placement, waterfall latch verification, and full SSA
+    /// dominance check.
+    #[cfg(test)]
+    pub(crate) fn test_stats(&self, dir_handle: Option<V>) -> TestStats {
+        let n = self.blocks.len();
+        // Live blocks in reverse postorder from entry block 0.
+        let mut visited = vec![false; n];
+        let mut post = Vec::new();
+        if n > 0 {
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            visited[0] = true;
+            while let Some((b, step)) = stack.pop() {
+                let succs = successors(self.blocks[b].term);
+                if step < succs.len() {
+                    stack.push((b, step + 1));
+                    let to = succs[step];
+                    if to < n && !visited[to] {
+                        visited[to] = true;
+                        stack.push((to, 0));
+                    }
+                } else {
+                    post.push(b);
+                }
+            }
+        }
+        post.reverse();
+        let order = post;
+        let mut rpo = vec![usize::MAX; n];
+        for (idx, &b) in order.iter().enumerate() {
+            rpo[b] = idx;
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for &b in &order {
+            for &to in &*successors(self.blocks[b].term) {
+                if rpo[to] != usize::MAX {
+                    preds[to].push(b);
+                }
+            }
+        }
+        // Immediate dominators (Cooper-Harvey-Kennedy).
+        let mut idom = vec![usize::MAX; n];
+        if let Some(&entry) = order.first() {
+            idom[entry] = entry;
+            let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+                while a != b {
+                    while rpo[a] > rpo[b] {
+                        a = idom[a];
+                    }
+                    while rpo[b] > rpo[a] {
+                        b = idom[b];
+                    }
+                }
+                a
+            };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in &order[1..] {
+                    let mut new = usize::MAX;
+                    for &p in preds[b].iter().filter(|&&p| idom[p] != usize::MAX) {
+                        new = if new == usize::MAX { p } else { intersect(&idom, p, new) };
+                    }
+                    if idom[b] != new {
+                        idom[b] = new;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            if rpo[a] == usize::MAX || rpo[b] == usize::MAX {
+                return false;
+            }
+            loop {
+                if b == a {
+                    return true;
+                }
+                if idom[b] == b || idom[b] == usize::MAX {
+                    return false;
+                }
+                b = idom[b];
+            }
+        };
+        // Map every defined instruction to (block, position within block).
+        let mut def_at: Vec<(usize, usize)> = vec![(usize::MAX, 0); self.insts.len()];
+        for &b in &order {
+            let blk = &self.blocks[b];
+            for (p, &id) in blk.phis.iter().chain(&blk.body).enumerate() {
+                def_at[id as usize] = (b, p);
+            }
+        }
+        let mut dominance_ok = true;
+        let mut dir_load_blocks = Vec::new();
+        let mut counter_branch_blocks = Vec::new();
+        let mut wave_first_blocks = std::collections::HashSet::new();
+        let mut stats = TestStats::default();
+        let is_counter_cond = |v: V| -> bool {
+            let mut work = vec![v];
+            for _ in 0..8 {
+                let Some(cur) = work.pop() else { break };
+                let V::Inst(id) = cur else { continue };
+                if self.tags.get(&id) == Some(&Tag::Counter) {
+                    return true;
+                }
+                if let Op::Bin(_, a, b) | Op::Cmp(_, a, b) = self.insts[id as usize].op {
+                    work.push(a);
+                    work.push(b);
+                }
+            }
+            false
+        };
+        for &b in &order {
+            let blk = &self.blocks[b];
+            for &id in &blk.phis {
+                if let Op::Phi(inc) = &self.insts[id as usize].op {
+                    for &(val, from) in inc {
+                        if rpo[from] == usize::MAX {
+                            continue;
+                        }
+                        if let V::Inst(u) = val {
+                            let (du, _) = def_at[u as usize];
+                            if du == usize::MAX || !dominates(du, from) {
+                                dominance_ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+            let phi_len = blk.phis.len();
+            for (idx, &id) in blk.body.iter().enumerate() {
+                let pos = phi_len + idx;
+                let op = &self.insts[id as usize].op;
+                for_each_operand(op, |v| {
+                    if let V::Inst(u) = v {
+                        let (du, pu) = def_at[u as usize];
+                        let ok = du != usize::MAX && if du == b { pu < pos } else { dominates(du, b) };
+                        if !ok {
+                            dominance_ok = false;
+                        }
+                    }
+                });
+                if let Op::Call(f, args) = op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.rawBufferLoad.f32" && dir_handle.is_some_and(|h| args.get(1) == Some(&h)) {
+                        stats.dir_loads += 1;
+                        dir_load_blocks.push(b);
+                    } else if name == "dx.op.waveReadLaneFirst.i32" {
+                        stats.wave_firsts += 1;
+                        wave_first_blocks.insert(b);
+                    } else if name == "dx.op.createHandleFromHeap"
+                        && let Some(&V::Const(c)) = args.get(3)
+                        && matches!(self.consts.get(c as usize), Some((_, Const::Int(x))) if *x != 0)
+                    {
+                        stats.nonuniform_create_handles += 1;
+                    }
+                }
+            }
+            if let Some(Term::CondBr(cond, _, _)) = blk.term {
+                if let V::Inst(u) = cond {
+                    let (du, _) = def_at[u as usize];
+                    if du == usize::MAX || !dominates(du, b) {
+                        dominance_ok = false;
+                    }
+                }
+                if is_counter_cond(cond) {
+                    counter_branch_blocks.push(b);
+                }
+            }
+        }
+        stats.counter_branches = counter_branch_blocks.len() as u32;
+        for &db in &dir_load_blocks {
+            if counter_branch_blocks.iter().any(|&cb| cb != db && dominates(cb, db)) {
+                stats.dir_loads_guarded_by_counter += 1;
+            }
+        }
+        for &b in &order {
+            if let Some(Term::CondBr(mine, _exit, header)) = self.blocks[b].term
+                && wave_first_blocks.contains(&header)
+                && let Some(Term::CondBr(h_mine, body, latch)) = self.blocks[header].term
+                && h_mine == mine
+                && latch == b
+                && body != b
+            {
+                stats.fixed_waterfall_latches += 1;
+            }
+        }
+        stats.dominance_ok = dominance_ok;
+        stats
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TestStats {
+    /// Number of `dx.op.rawBufferLoad.f32` calls reading `SLOT_MEMORY`.
+    pub dir_loads: u32,
+    /// Number of `dx.op.waveReadLaneFirst.i32` calls.
+    pub wave_firsts: u32,
+    /// Number of `dx.op.createHandleFromHeap` calls with `nonUniformIndex = true`.
+    pub nonuniform_create_handles: u32,
+    /// Number of blocks terminating on a `Tag::Counter` condition (`walk_over` / loop limit).
+    pub counter_branches: u32,
+    /// Number of `SLOT_MEMORY` loads strictly dominated by a `Tag::Counter` branch.
+    pub dir_loads_guarded_by_counter: u32,
+    /// Number of waterfall latch blocks matching the fixed `09f7836` shape
+    /// (`header -> (mine ? body : latch); latch -> (mine ? exit : header)`).
+    pub fixed_waterfall_latches: u32,
+    /// True iff every SSA operand in every live block is properly dominated.
+    pub dominance_ok: bool,
 }
 
 const MODULE_BLOCK: u64 = 8;

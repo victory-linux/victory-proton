@@ -559,7 +559,20 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_inner().0
+    }
+
+    /// Like [`Self::finish`], returning post-optimisation module stats for unit tests.
+    #[cfg(test)]
+    pub(crate) fn finish_with_stats(self) -> (Vec<u8>, super::bitcode::TestStats) {
+        let (dxil, this) = self.finish_inner();
+        let dir = this.root_srvs.iter().find(|r| r.0 == SLOT_MEMORY).map(|r| r.1);
+        let stats = this.m.test_stats(dir);
+        (dxil, stats)
+    }
+
+    fn finish_inner(mut self) -> (Vec<u8>, Self) {
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -991,7 +1004,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), self)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

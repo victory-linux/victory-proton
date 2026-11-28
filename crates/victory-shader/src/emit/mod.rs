@@ -1233,6 +1233,308 @@ mod tests {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
     }
+
+    #[test]
+    fn the_walk_limit_switch_parses_or_falls_back() {
+        assert_eq!(DEFAULT_WALK_LIMIT, 1024);
+        assert_eq!(parse_walk_limit(None), DEFAULT_WALK_LIMIT);
+        assert_eq!(parse_walk_limit(Some("384")), 384);
+        assert_eq!(parse_walk_limit(Some("512")), 512);
+        assert_eq!(parse_walk_limit(Some(" 0x200 ")), 512);
+        assert_eq!(parse_walk_limit(Some("1")), 1);
+        for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
+            assert_eq!(parse_walk_limit(Some(bad)), DEFAULT_WALK_LIMIT, "{bad:?}");
+        }
+        // Without VICTORY_WALK_LIMIT set, release and diagnostics builds both return DEFAULT_WALK_LIMIT.
+        if std::env::var_os("VICTORY_WALK_LIMIT").is_none() {
+            assert_eq!(walk_limit(), DEFAULT_WALK_LIMIT);
+        }
+    }
+
+    /// Lowers a synthetic compute shader with root constants `s[0:3]` and a
+    /// descriptor table at `s4` (raw buffer SRV at dword 0, raw buffer UAV at
+    /// dword 8), returning the post-optimisation `Lowered` result.
+    fn lower_rt_compute(words: &[u32], wave64: bool, threads: u32, lds_dwords: u32) -> lower::Lowered {
+        let table = |kind, at| crate::native::UsedResource {
+            kind,
+            root: crate::native::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let lds_blocks = if lds_dwords > 0 {
+            (lds_dwords * 4).div_ceil(512) << 15
+        } else {
+            0
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 24,
+            layout: vec![
+                crate::native::RootParam {
+                    root: crate::native::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::native::RootParam {
+                    root: crate::native::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                table(crate::native::ResourceType::Srv, 0),
+                table(crate::native::ResourceType::Uav, 8),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | lds_blocks,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::spill::build(&native).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = crate::io::raise(&p, &native).expect("io::raise");
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    /// Prelude loading SRV `s[8:11]`, UAV `s[12:15]`, and a per-lane 64-bit
+    /// title-memory address `v[2:3]` from the SRV.
+    fn memory_base_prelude() -> Vec<u32> {
+        vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+            0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+            0xE034_1000,
+            0x8002_0214, // buffer_load_dwordx2 v[2:3], v20, s[8:11], 0 offen
+        ]
+    }
+
+    /// Minimal BVH64 node-test body reading operands from SRV `s[8:11]` and
+    /// storing results to UAV `s[12:15]`, optionally wrapped in a traversal loop
+    /// and/or using `v_mbcnt` (`console_lanes`).
+    fn bvh_walker_program(in_loop: bool, with_post_load: bool, with_mbcnt: bool) -> Vec<u32> {
+        let mut w = memory_base_prelude();
+        w.extend([
+            0xE038_1000,
+            0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+            0xE038_1010,
+            0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+            0xE038_1020,
+            0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+            0xBE98_0380, // s_mov_b32 s24, 0
+            0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF,
+            0x8900_03FF, // s_mov_b32 s27, 0x890003ff (RETURN_BARYCENTRICS)
+        ]);
+        if with_mbcnt {
+            w.extend([
+                0xD765_0015, // v_mbcnt_lo_u32_b32 v21, exec_lo, 0
+                0x0001_007E,
+            ]);
+        }
+        if in_loop {
+            w.push(0xBE90_0380); // s_mov_b32 s16, 0
+        }
+        let loop_start = w.len();
+        // image_bvh64_intersect_ray v[13:16], [v1..v12], s[24:27]
+        w.extend([0xF19C_9F07, 0x0006_0D01, 0x0504_0302, 0x0908_0706, 0x000C_0B0A]);
+        if with_post_load {
+            // global_load_dwordx4 v[17:20], v[2:3], off offset:0
+            w.extend([0xDC38_8000, 0x117D_0002]);
+            // v_add_nc_u32 v13, v13, v17
+            w.push(0x4A1A_230D);
+        }
+        if with_mbcnt {
+            // v_add_nc_u32 v13, v13, v21
+            w.push(0x4A1A_2B0D);
+        }
+        if in_loop {
+            w.extend([
+                0x8110_8110, // s_add_i32 s16, s16, 1
+                0xBF0A_0010, // s_cmp_lt_u32 s16, s0
+            ]);
+            let rel = (loop_start as i32) - (w.len() as i32) - 1;
+            w.push(0xBF85_0000 | (rel as u32 & 0xFFFF)); // s_cbranch_scc1 LOOP
+        }
+        w.extend([
+            0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+            0xE078_1000,
+            0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    }
+
+    #[test]
+    fn wave64_rt_ray_walker_is_exempt_from_uav_wave64_arm() {
+        let was_wave = lower::TEST_HOST_WAVE.replace(Some(64));
+        let was_rt = lower::TEST_RT_WAVE64.replace(Some(false));
+        // RT ray-walking compute shader (wave64, writes UAVs, group 64): NOT forced to WaveSize(64).
+        let rt_words = bvh_walker_program(false, false, false);
+        let rt_default = lower_rt_compute(&rt_words, true, 64, 0);
+        assert_eq!(rt_default.wave_size, None, "RT ray walker should run native Wave32 on RDNA 4");
+        // Opt-in VICTORY_RT_WAVE64=1 restores WaveSize(64).
+        lower::TEST_RT_WAVE64.set(Some(true));
+        let rt_opt_in = lower_rt_compute(&rt_words, true, 64, 0);
+        assert_eq!(rt_opt_in.wave_size, Some(64), "VICTORY_RT_WAVE64=1 opts RT walkers back into Wave64");
+        // Still Wave64 when console_lanes or one_wave && lds_dwords > 0 require it.
+        lower::TEST_RT_WAVE64.set(Some(false));
+        let rt_lds = lower_rt_compute(&rt_words, true, 64, 128);
+        assert_eq!(rt_lds.wave_size, Some(64), "one-wave LDS still requires WaveSize(64)");
+        let rt_lanes = lower_rt_compute(&bvh_walker_program(false, false, true), true, 64, 0);
+        assert_eq!(rt_lanes.wave_size, Some(64), "console_lanes still requires WaveSize(64)");
+        // Non-RT wave64 UAV compute shader still gets WaveSize(64) via #3766.
+        let mut non_rt = memory_base_prelude();
+        non_rt.extend([
+            0x7E1A_0281, // v_mov_b32 v13, 1
+            0xE070_1000,
+            0x8003_0D14, // buffer_store_dword v13, v20, s[12:15], 0 offen
+            0xBF81_0000, // s_endpgm
+        ]);
+        let uav_compute = lower_rt_compute(&non_rt, true, 64, 0);
+        assert_eq!(uav_compute.wave_size, Some(64), "non-RT wave64 UAV compute still gets WaveSize(64)");
+        lower::TEST_RT_WAVE64.set(was_rt);
+        lower::TEST_HOST_WAVE.set(was_wave);
+    }
+
+    #[test]
+    fn memory_near_coalesces_consecutive_loads_and_preserves_dominance() {
+        let mut consec = memory_base_prelude();
+        consec.extend([
+            0xDC38_8000, 0x047D_0002, // global_load_dwordx4 v[4:7],   v[2:3], off offset:0
+            0xDC38_8010, 0x087D_0002, // global_load_dwordx4 v[8:11],  v[2:3], off offset:16
+            0xDC38_8020, 0x0C7D_0002, // global_load_dwordx4 v[12:15], v[2:3], off offset:32
+            0xDC38_8030, 0x107D_0002, // global_load_dwordx4 v[16:19], v[2:3], off offset:48
+            0x4A08_1104,              // v_add_nc_u32 v4, v4, v8
+            0x4A08_1904,              // v_add_nc_u32 v4, v4, v12
+            0x4A08_2104,              // v_add_nc_u32 v4, v4, v16
+            0xE070_1000, 0x8003_0414, // buffer_store_dword v4, v20, s[12:15], 0 offen
+            0xBF81_0000,              // s_endpgm
+        ]);
+        let was_near = lower::TEST_MEMORY_NEAR.replace(Some(false));
+        let off = lower_rt_compute(&consec, false, 32, 0);
+        lower::TEST_MEMORY_NEAR.set(Some(true));
+        let on = lower_rt_compute(&consec, false, 32, 0);
+        assert!(off.stats.dominance_ok && on.stats.dominance_ok, "SSA dominance valid");
+        assert_eq!(off.stats.dir_loads, 4);
+        assert_eq!(off.stats.wave_firsts, 4);
+        assert_eq!(off.stats.fixed_waterfall_latches, 4);
+        assert_eq!(on.stats.dir_loads, 2, "4 consecutive loads coalesce to page0 + rare page1");
+        assert_eq!(on.stats.wave_firsts, 2, "4 consecutive loads coalesce to 1 fast + 1 rare waterfall");
+        assert_eq!(on.stats.fixed_waterfall_latches, 2, "09f7836 waterfall latch shape preserved");
+        assert_eq!(on.stats.nonuniform_create_handles, 0, "compute loads use uniform waterfall handles");
+
+        // Cross-block diamond: THEN and ELSE sibling loads must NOT be reused by each other or JOIN.
+        let mut diamond = memory_base_prelude();
+        diamond.extend([
+            0xBF06_8000,              // s_cmp_eq_u32 s0, 0
+            0xBF85_0003,              // s_cbranch_scc1 ELSE (+3 dwords)
+            0xDC30_8000, 0x047D_0002, // THEN: global_load_dword v4, v[2:3], off offset:0
+            0xBF82_0002,              // s_branch JOIN (+2 dwords)
+            0xDC30_8010, 0x047D_0002, // ELSE: global_load_dword v4, v[2:3], off offset:16
+            0xDC30_8020, 0x057D_0002, // JOIN: global_load_dword v5, v[2:3], off offset:32
+            0x4A08_0B04,              // v_add_nc_u32 v4, v4, v5
+            0xE070_1000, 0x8003_0414, // buffer_store_dword v4, v20, s[12:15], 0 offen
+            0xBF81_0000,              // s_endpgm
+        ]);
+        let d_on = lower_rt_compute(&diamond, false, 32, 0);
+        assert!(d_on.stats.dominance_ok, "no cross-block dominance violation in if/else/join");
+        assert_eq!(d_on.stats.dir_loads, 3, "sibling blocks do not share non-dominating looks");
+
+        // Prepending a dominating load in entry lets THEN, ELSE, and JOIN all share it safely.
+        let mut dom_diamond = memory_base_prelude();
+        dom_diamond.extend([
+            0xDC30_8040, 0x067D_0002, // ENTRY: global_load_dword v6, v[2:3], off offset:64
+            0xBF06_8000,              // s_cmp_eq_u32 s0, 0
+            0xBF85_0003,              // s_cbranch_scc1 ELSE
+            0xDC30_8000, 0x047D_0002, // THEN: global_load_dword v4, v[2:3], off offset:0
+            0xBF82_0002,              // s_branch JOIN
+            0xDC30_8010, 0x047D_0002, // ELSE: global_load_dword v4, v[2:3], off offset:16
+            0xDC30_8020, 0x057D_0002, // JOIN: global_load_dword v5, v[2:3], off offset:32
+            0x4A08_0B04,              // v_add_nc_u32 v4, v4, v5
+            0x4A08_0D04,              // v_add_nc_u32 v4, v4, v6
+            0xE070_1000, 0x8003_0414, // buffer_store_dword v4, v20, s[12:15], 0 offen
+            0xBF81_0000,              // s_endpgm
+        ]);
+        let dd_on = lower_rt_compute(&dom_diamond, false, 32, 0);
+        lower::TEST_MEMORY_NEAR.set(Some(false));
+        let dd_off = lower_rt_compute(&dom_diamond, false, 32, 0);
+        assert!(dd_on.stats.dominance_ok, "dominating entry look safely shared across diamond");
+        assert_ne!(dd_on.dxil, dd_off.dxil, "dominating look emits page-match fast paths");
+        lower::TEST_MEMORY_NEAR.set(was_near);
+    }
+
+    #[test]
+    fn bvh_memory_is_guarded_by_walk_limit_and_skips_unused_nonuniform_handle() {
+        let was_near = lower::TEST_MEMORY_NEAR.replace(Some(true));
+        // Walk loop with only image_bvh64_intersect_ray: both first-half and
+        // second-half directory loads must be strictly dominated by walk_over.
+        let bvh_only = lower_rt_compute(&bvh_walker_program(true, false, false), false, 32, 0);
+        assert!(bvh_only.stats.dominance_ok, "SSA dominance valid in walk loop");
+        assert!(
+            bvh_only.stats.counter_branches >= 1,
+            "walk_over counter branch emitted: {:?}",
+            bvh_only.stats
+        );
+        assert_eq!(bvh_only.stats.dir_loads, 2, "first half + rare page-crossing second half");
+        assert_eq!(
+            bvh_only.stats.dir_loads_guarded_by_counter, bvh_only.stats.dir_loads,
+            "every bvh_memory directory lookup must sit strictly inside begin_guarded(gate_on)"
+        );
+        assert_eq!(
+            bvh_only.nonuniform_handles, 1,
+            "only the rare 1-in-1024 bvh_second_half page-crossing branch uses a nonuniform handle"
+        );
+        assert_eq!(bvh_only.stats.nonuniform_create_handles, 1);
+        assert_eq!(bvh_only.stats.fixed_waterfall_latches, 1);
+
+        // Walk loop with image_bvh64_intersect_ray followed by a global_load_dwordx4:
+        // the joined Look from bvh() is safely shared after end_guarded.
+        let words = bvh_walker_program(true, true, false);
+        let on = lower_rt_compute(&words, false, 32, 0);
+        lower::TEST_MEMORY_NEAR.set(Some(false));
+        let off = lower_rt_compute(&words, false, 32, 0);
+        lower::TEST_MEMORY_NEAR.set(was_near);
+        assert!(on.stats.dominance_ok && off.stats.dominance_ok, "SSA dominance valid with post-BVH load");
+        assert_eq!(on.nonuniform_handles, 1);
+        assert_eq!(on.stats.nonuniform_create_handles, 1);
+        assert!(
+            on.stats.fixed_waterfall_latches >= 2,
+            "both image_bvh and post-BVH global_load preserve the 09f7836 waterfall latch shape"
+        );
+        assert_ne!(
+            on.dxil, off.dxil,
+            "post-BVH global_load shares the joined Look from image_bvh when VICTORY_MEMORY_NEAR=1"
+        );
+    }
     use super::container::SigElement;
     use super::shader::Shader;
     use super::*;

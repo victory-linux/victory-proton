@@ -72,6 +72,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Post-optimisation DXIL stats and SSA dominance verification.
+    #[cfg(test)]
+    pub stats: super::bitcode::TestStats,
 }
 
 pub(crate) struct Parts<'a> {
@@ -1591,6 +1594,25 @@ thread_local! {
     pub(super) static TEST_MEMORY_NEAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_RT_WAVE64=1`: allow the `#3766` UAV arm to force `WaveSize(64)` on
+/// ray-tracing compute shaders (`traces_rays`). Off by default so RDNA 4 runs
+/// ray walkers in native Wave32 unless they require console lanes or wave-local LDS.
+fn rt_wave64() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_WAVE64.get() {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_RT_WAVE64").is_some_and(|v| v == "1"));
+    *ON
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`rt_wave64`], for its thread only.
+    pub(super) static TEST_RT_WAVE64: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -1741,7 +1763,7 @@ thread_local! {
     pub(super) static THREAD_MAX_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 
 /// Override the detected wave width for the current translation worker.
@@ -2016,6 +2038,7 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let traces_rays = insts().any(|i| i.name().starts_with("image_bvh"));
         let raw_typed_loads = raw_typed_loads()
             && x.native.stage == HwStage::Cs
             && writes_uavs
@@ -2164,10 +2187,17 @@ impl<'a> Lower<'a> {
             // On 64-lane AMD hosts, wave64 compute shaders writing UAVs with
             // groups > 32 threads must declare WaveSize(64) so RADV/AMD does
             // not split a console wave into two 32-lane waves and lose UAV
-            // ordering across halves (`Marvisak/VIctory#3766`).
+            // ordering across halves (`Marvisak/VIctory#3766`). Exempt
+            // ray-walking shaders (`traces_rays`) unless opted in via
+            // `VICTORY_RT_WAVE64=1`: forcing Wave64 on RT walkers doubles
+            // waterfall lane divergence and VGPR pressure on native-Wave32 RDNA 4.
             if console_lanes
                 || one_wave && s.lds_dwords > 0
-                || wave == 64 && host_max_wave() >= 64 && writes_uavs && group > 32
+                || wave == 64
+                    && host_max_wave() >= 64
+                    && writes_uavs
+                    && group > 32
+                    && (!traces_rays || rt_wave64())
             {
                 s.wave_size = Some(wave);
             }
@@ -2373,7 +2403,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             walks: HashMap::new(),
-            rays: None,
+            rays: Some(traces_rays),
             abort: None,
             counted_only: HashSet::new(),
             forced_exits: HashMap::new(),
@@ -3110,6 +3140,14 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let nonuniform_handles = self.s.nonuniform_handles;
+        #[cfg(test)]
+        let wave_ops = self.s.flags & flags::WAVE_OPS != 0;
+        #[cfg(test)]
+        let (dxil, stats) = self.s.finish_with_stats();
+        #[cfg(not(test))]
+        let dxil = self.s.finish();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -3118,10 +3156,12 @@ impl<'a> Lower<'a> {
             root_uavs,
             half_views,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            dxil: self.s.finish(),
+            wave_ops,
+            #[cfg(test)]
+            stats,
+            dxil,
             user_data,
             samplers: self.samplers,
         })
