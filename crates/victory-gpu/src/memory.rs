@@ -99,6 +99,18 @@ const AGAIN: u64 = 8;
 /// From a root view; from one that is written (a structure being built).
 const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
+
+/// What is readied from a view the builder writes (a structure being
+/// built): [`BUILT`], or `VICTORY_BUILT_MB`.
+fn built() -> u64 {
+    static SET: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_BUILT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(BUILT, |mb| mb << 20)
+    });
+    *SET
+}
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
 /// Pages taken from the faults, of one frame and in all, at most: a ray in a
@@ -107,15 +119,43 @@ const BACK: u64 = 256 << 10;
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
 
-/// Pages taken from the faults in all (`VICTORY_BVH_FAULTS_ALL=<n>`; unset:
-/// [`FAULTS_ALL`]). With ray tracing the bound is met in the first minute
-/// (run play-1126-0921: at 63 s), and from then on 130-500 pages a frame that
-/// the walking programs touch have no copy for the rest of the run.
-fn faults_all() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_BVH_FAULTS_ALL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(FAULTS_ALL)
-    })
+/// Pages that keep faulting: past [`FAULTS_ALL`] a page is still taken once
+/// it has faulted in [`persist`]`.0` frames, up to `.1` such pages. Most
+/// faults are pages a garbage pointer reached once; the cap in all went on
+/// those in the first seconds, and pages rays read every frame read zeros for
+/// the rest of the run. `VICTORY_FAULT_PERSIST=<frames>,<pages>` (0 frames: off).
+fn persist() -> (u32, usize) {
+    static SET: std::sync::LazyLock<(u32, usize)> = std::sync::LazyLock::new(|| {
+        parse_persist(std::env::var("VICTORY_FAULT_PERSIST").ok().as_deref())
+    });
+    *SET
+}
+
+fn parse_persist(value: Option<&str>) -> (u32, usize) {
+    let mut n = value.unwrap_or_default().split(',').map(|v| v.trim().parse::<usize>().ok());
+    (n.next().flatten().unwrap_or(3) as u32, n.next().flatten().unwrap_or(16384))
+}
+
+/// [`FAULTS`] and [`FAULTS_ALL`], or `VICTORY_FAULT_CAPS=<a frame>,<in all>`
+/// (`VICTORY_BVH_FAULTS_ALL` for the second as well).
+fn fault_caps() -> (usize, usize) {
+    static SET: std::sync::LazyLock<(usize, usize)> = std::sync::LazyLock::new(|| {
+        let caps = parse_fault_caps(
+            std::env::var("VICTORY_FAULT_CAPS").ok().as_deref(),
+            std::env::var("VICTORY_BVH_FAULTS_ALL").ok().as_deref(),
+        );
+        if caps != (FAULTS, FAULTS_ALL) {
+            tracing::info!(frame = caps.0, all = caps.1, "title memory by address: pages taken from the faults");
+        }
+        caps
+    });
+    *SET
+}
+
+fn parse_fault_caps(caps_env: Option<&str>, all_env: Option<&str>) -> (usize, usize) {
+    let mut n = caps_env.unwrap_or_default().split(',').map(|v| v.trim().parse::<usize>().ok());
+    let all = all_env.and_then(|v| v.trim().parse().ok()).unwrap_or(FAULTS_ALL);
+    (n.next().flatten().unwrap_or(FAULTS), n.next().flatten().unwrap_or(all))
 }
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
@@ -182,6 +222,13 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
+    /// Pages that faulted: the frames they did in, and the last.
+    fault_seen: HashMap<u64, (u32, u64)>,
+    /// Pages taken for faulting in several frames.
+    persisted: usize,
+    /// Structures whose compacted size the builder was asked for: where the
+    /// size goes ([`Memory::size_of_copy`]).
+    size_slots: HashMap<u64, u64>,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -218,6 +265,13 @@ struct Stats {
     /// pages taken from faults, and the different pages faulted.
     left: u64,
     distinct: std::collections::HashSet<u64>,
+    /// Faults by what found them: loads, loads of programs that trace rays,
+    /// stores, stores of such programs.
+    kinds: [u64; 4],
+    /// Faults on pages a window outside buffers holds already.
+    in_window: u64,
+    /// Copies of structures over 4 MiB readied whole.
+    copies_sized: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -265,6 +319,9 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            fault_seen: HashMap::new(),
+            persisted: 0,
+            size_slots: HashMap::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -673,13 +730,23 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
+        let mut stores = std::collections::HashSet::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
             let at = unsafe { self.faults.1.add(i) };
             // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
+            let noted = unsafe { at.read_volatile() };
+            if noted != 0 {
+                // (The shader's marks: a store, a program that traces rays.)
+                self.stats.kinds[(noted >> 30) as usize] += 1;
+                let page = noted & 0x3FFF_FFFF;
+                if noted & (1 << 31) != 0 {
+                    stores.insert(u64::from(page));
+                }
+                if crate::shadow::window_over(u64::from(page) * PAGE, PAGE).is_some() {
+                    self.stats.in_window += 1;
+                }
                 pages.push(u64::from(page));
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
@@ -690,20 +757,43 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
-        let all = faults_all();
+        let (frame_cap, all_cap) = fault_caps();
+        let (frames, most) = persist();
         for &page in &pages {
             self.stats.distinct.insert(page);
             if self.copy_of(page).is_some() {
                 continue;
             }
-            if made < FAULTS && self.faulted < all {
-                if self.map(page) {
-                    made += 1;
-                    self.faulted += 1;
-                    self.bring(page, page + 1);
+            // A store that found no page was dropped: the structure it wrote
+            // has a hole until it is written again. Those pages are few and
+            // taken past the cap in all. Pages that keep faulting across
+            // several frames are also taken past the cap, up to `most`.
+            let stored = stores.contains(&page);
+            let seen = {
+                if self.fault_seen.len() > 1 << 20 {
+                    self.fault_seen.retain(|_, s| s.0 >= 2);
                 }
-            } else {
+                let frame = self.frame;
+                let e = self.fault_seen.entry(page).or_insert((0, u64::MAX));
+                if e.1 != frame {
+                    *e = (e.0 + 1, frame);
+                }
+                e.0
+            };
+            let kept = frames > 0 && seen >= frames && self.persisted < most;
+            if made >= frame_cap || (self.faulted >= all_cap && !stored && !kept) {
                 self.stats.left += 1;
+                continue;
+            }
+            let past_cap = self.faulted >= all_cap && !stored;
+            if self.map(page) {
+                made += 1;
+                self.faulted += 1;
+                if past_cap {
+                    self.persisted += 1;
+                }
+                self.fault_seen.remove(&page);
+                self.bring(page, page + 1);
             }
         }
         self.stats.faults += pages.len() as u64;
@@ -711,7 +801,7 @@ impl Memory {
         // which of them hold a packed structure's first bytes or lie in a
         // title buffer (to tell walked structures from stray pointers).
         static WHOLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if made < pages.len() && self.faulted >= faults_all() && WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+        if made < pages.len() && self.faulted >= all_cap && WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
             let mut text = String::new();
             for &page in pages.iter().filter(|&&p| self.copy_of(p).is_none()) {
                 let at = page * PAGE;
@@ -740,6 +830,22 @@ impl Memory {
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
             );
         }
+    }
+
+    /// The size of a structure the builder copies (compacts) from `from`: what
+    /// the title read for it from the slot its size was asked into, if that
+    /// is a size over 4 MiB and under 64 MiB. The copy wrote it whole: past
+    /// the 4 MiB readied from a written view its stores were dropped and the
+    /// structure stood cut off.
+    fn size_of_copy(&self, from: u64) -> Option<u64> {
+        if from < 1 << 32 || crate::shadow::in_buffer(from, 1).is_some() {
+            return None;
+        }
+        let slot = *self.size_slots.get(&from)?;
+        let mut b = [0u8; 8];
+        crate::host::copy_mapped(b.as_mut_ptr(), slot as *const u8, 8, false);
+        let len = u64::from_le_bytes(b);
+        (BUILT < len && len <= 64 << 20).then_some(len)
     }
 
     /// The structures named in a list's upload memory around `address`
@@ -804,7 +910,9 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {} ({} for faulting in several frames); \
+             faults per frame by what found them: {:.1} loads, {:.1} loads tracing rays, {:.1} stores, {:.1} stores tracing rays; \
+             {:.1} on pages a window holds; {} big structures' copies readied whole; \
              since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds ({} in all)",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
@@ -828,9 +936,16 @@ impl Memory {
             s.came[2],
             s.came[3],
             self.faulted,
+            self.persisted,
+            s.kinds[0] as f64 / frames,
+            s.kinds[1] as f64 / frames,
+            s.kinds[2] as f64 / frames,
+            s.kinds[3] as f64 / frames,
+            s.in_window as f64 / frames,
+            s.copies_sized,
             s.distinct.len(),
             s.left as f64 / frames,
-            faults_all()
+            fault_caps().1
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -978,6 +1093,26 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
+    if builds
+        && asks_size(written, constants, threads)
+        && let [lo, hi, 1, ..] = *constants
+        && let Some(&slot) = written.first()
+    {
+        if m.size_slots.len() > 1 << 16 {
+            m.size_slots.clear();
+        }
+        m.size_slots.insert(u64::from(lo) | u64::from(hi) << 32, slot);
+    }
+    if builds
+        && threads == Some([32, 1, 1])
+        && let [from, to] = *written
+        && let Some(len) = m.size_of_copy(from)
+        && list.first_use(usize::MAX - (7 << 33) - (to >> 2 & 0x7FFF_FFFF) as usize)
+    {
+        m.ready(from, len);
+        m.ready(to, len);
+        m.stats.copies_sized += 1;
+    }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
@@ -1054,7 +1189,7 @@ pub(crate) fn ready(
                     (built.1, built.2) = (frame, built.2 + 1);
                 }
                 let before = held(m);
-                m.ready(at, BUILT);
+                m.ready(at, built());
                 came[1] += held(m).saturating_sub(before);
             }
         }
@@ -1352,5 +1487,16 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn fault_persist_and_caps_parse_defaults_and_overrides() {
+        assert_eq!(parse_persist(None), (3, 16384));
+        assert_eq!(parse_persist(Some("0")), (0, 16384));
+        assert_eq!(parse_persist(Some("5, 8192")), (5, 8192));
+        assert_eq!(parse_fault_caps(None, None), (FAULTS, FAULTS_ALL));
+        assert_eq!(parse_fault_caps(None, Some("4096")), (FAULTS, 4096));
+        assert_eq!(parse_fault_caps(Some("256,8192"), Some("4096")), (256, 8192));
+        assert_eq!(parse_fault_caps(Some("256"), Some("4096")), (256, 4096));
     }
 }

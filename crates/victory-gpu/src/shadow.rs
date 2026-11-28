@@ -5683,6 +5683,17 @@ fn committed_reach(from: u64, limit: u64) -> u64 {
     at.min(limit)
 }
 
+/// The window outside buffers that holds the 64 KiB page at `start`
+/// whole, if one is there (the longest).
+pub(crate) fn window_over(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let from = start.saturating_sub(64 << 20);
+    map.range((from, 0)..=(start, u64::MAX))
+        .filter(|&(&(s, l), sh)| s <= start && s + l >= start + len && !sh.mapped)
+        .max_by_key(|&(&(_, l), _)| l)
+        .map(|(_, sh)| sh.clone())
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
