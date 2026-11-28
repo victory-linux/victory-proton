@@ -2126,7 +2126,14 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // On 64-lane AMD hosts, wave64 compute shaders writing UAVs with
+            // groups > 32 threads must declare WaveSize(64) so RADV/AMD does
+            // not split a console wave into two 32-lane waves and lose UAV
+            // ordering across halves (`Marvisak/VIctory#3766`).
+            if console_lanes
+                || one_wave && s.lds_dwords > 0
+                || wave == 64 && host_max_wave() >= 64 && writes_uavs && group > 32
+            {
                 s.wave_size = Some(wave);
             }
         }
@@ -9062,11 +9069,19 @@ impl<'a> Lower<'a> {
                 let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
                 let (lo, hi) = self.split64(r);
+                // Carry is `r < c` (unsigned), on dwords: AMD's compiler gets
+                // i64 `icmp` wrong when `c` shares a register with the second
+                // factor (`fxceless/victory-fork#1507`).
+                let (xlo, xhi) = self.split64(x);
+                let hi_lt = self.s.m.cmp(c, pred::IULT, hi, xhi);
+                let hi_eq = self.s.m.cmp(c, pred::EQ, hi, xhi);
+                let lo_lt = self.s.m.cmp(c, pred::IULT, lo, xlo);
+                let lo_lt = self.s.m.bin(c, Bin::And, hi_eq, lo_lt);
+                let carry = self.s.m.bin(c, Bin::Or, hi_lt, lo_lt);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
@@ -10040,6 +10055,42 @@ impl<'a> Lower<'a> {
                 // register: zero-extended.
                 let x = self.operand(inst, &op)?;
                 Ok(self.s.m.cast(c, Cast::ZExt, x, i64t))
+            }
+        }
+    }
+
+    /// Operand `k` of a 64-bit instruction as `(lo, hi)` i32 dwords, matching
+    /// [`Self::src64`] sign/zero-extension rules (`fxceless/victory-fork#1506`).
+    fn src64_dwords(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
+            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
+            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
+            Ok((lo, hi))
+        };
+        match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Scalar { code, .. } if code != NULL => {
+                pair(self, Reg::S(code), Reg::S(code + 1))
+            }
+            Operand::Const(k @ 128..=208) => {
+                let x = crate::resource::inline(k).ok_or("a special operand")?;
+                let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
+                Ok((self.s.m.i32(x), self.s.m.i32(hi)))
+            }
+            Operand::Literal(x) if inst.name().ends_with("_i64") => {
+                let hi = if (x as i32) < 0 { u32::MAX } else { 0 };
+                Ok((self.s.m.i32(x), self.s.m.i32(hi)))
+            }
+            _ => {
+                let x = self.operand(inst, &op)?;
+                Ok((x, self.s.m.i32(0)))
             }
         }
     }
@@ -11432,22 +11483,44 @@ impl<'a> Lower<'a> {
                 }
             }
             "u64" | "i64" => {
-                let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
+                // Compare high then low dwords: AMD's compiler misorders i64
+                // `icmp` on overlapping register pairs (`Marvisak#1599`,
+                // `fxceless/victory-fork#1506`).
+                let (alo, ahi) = self.src64_dwords(inst, 0)?;
+                let (blo, bhi) = self.src64_dwords(inst, 1)?;
                 let signed = ty == "i64";
-                let p = match op {
-                    "eq" => pred::EQ,
-                    "ne" | "lg" => pred::NE,
-                    "lt" if signed => pred::SLT,
-                    "le" if signed => pred::SLE,
-                    "gt" if signed => pred::SGT,
-                    "ge" if signed => pred::SGE,
-                    "lt" => pred::IULT,
-                    "le" => pred::IULE,
-                    "gt" => pred::IUGT,
-                    "ge" => pred::IUGE,
+                let cmp = |l: &mut Self, p, x, y| l.s.m.cmp(c, p, x, y);
+                match op {
+                    "eq" | "ne" | "lg" => {
+                        let lo = cmp(self, pred::EQ, alo, blo);
+                        let hi = cmp(self, pred::EQ, ahi, bhi);
+                        let eq = self.s.m.bin(c, Bin::And, lo, hi);
+                        if op == "eq" {
+                            eq
+                        } else {
+                            let yes = self.s.m.bool(true);
+                            self.s.m.bin(c, Bin::Xor, eq, yes)
+                        }
+                    }
+                    "lt" | "le" | "gt" | "ge" => {
+                        let (hi_p, lo_p) = match (op, signed) {
+                            ("lt", true) => (pred::SLT, pred::IULT),
+                            ("le", true) => (pred::SLT, pred::IULE),
+                            ("gt", true) => (pred::SGT, pred::IUGT),
+                            ("ge", true) => (pred::SGT, pred::IUGE),
+                            ("lt", false) => (pred::IULT, pred::IULT),
+                            ("le", false) => (pred::IULT, pred::IULE),
+                            ("gt", false) => (pred::IUGT, pred::IUGT),
+                            _ => (pred::IUGT, pred::IUGE),
+                        };
+                        let hi = cmp(self, hi_p, ahi, bhi);
+                        let hi_eq = cmp(self, pred::EQ, ahi, bhi);
+                        let lo = cmp(self, lo_p, alo, blo);
+                        let lo = self.s.m.bin(c, Bin::And, hi_eq, lo);
+                        self.s.m.bin(c, Bin::Or, hi, lo)
+                    }
                     _ => return Err("a 64-bit compare"),
-                };
-                self.s.m.cmp(c, p, a, b)
+                }
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
@@ -12605,6 +12678,41 @@ impl<'a> Lower<'a> {
                     } else {
                         args.extend(&os[..2]);
                         args.push(self.s.m.i32(dmask.trailing_zeros()));
+                        // Opaque tile light classifier: coverage quad comes
+                        // from a stencil-plane SRV's G channel as unsigned
+                        // integer bits (`fxceless/victory-fork#1519`).
+                        if name == "image_gather4_lz" && *dmask == 2 && !*d16
+                            && kind == 2 && inst.machine.offset == 0xe4 && sampler_choice.is_none()
+                            && matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads == [8, 8, 1])
+                            && super::container::hash(&self.x.native.code) == [
+                                0x76, 0xc2, 0xab, 0xcc, 0x80, 0x31, 0xf7, 0x0e,
+                                0xf2, 0x99, 0x06, 0x84, 0x05, 0x39, 0x5f, 0xc0,
+                            ]
+                            && let Some((integer, _)) = self.integer_view(src)?
+                        {
+                            let Operand::Vector { reg, .. } = *data else {
+                                return Err("a gather result");
+                            };
+                            let int_handle = self.handle(site, src, false, (props.0, (4 << 8) | 5))?; // uint4
+                            let (ui, fp, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                            self.s.m.terminate(c, Term::CondBr(integer, ui, fp));
+                            let int_ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+                            let float = self.s.op(fp, "textureGather.f32", Attr::ReadOnly, self.s.t.res_ret, 73, &args);
+                            args[0] = int_handle;
+                            let uint = self.s.op(ui, "textureGather.i32", Attr::ReadOnly, int_ret, 73, &args);
+                            self.s.m.terminate(ui, Term::Br(join));
+                            self.s.m.terminate(fp, Term::Br(join));
+                            self.cur = join;
+                            for ch in 0..4 {
+                                let u = self.s.m.extract(ui, uint, ch);
+                                let f = self.s.m.extract(fp, float, ch);
+                                let bits = self.s.m.cast(fp, Cast::Bitcast, f, self.s.t.i32);
+                                let v = self.s.m.phi(join, self.s.t.i32);
+                                self.s.m.set_phi(v, vec![(u, ui), (bits, fp)]);
+                                self.write(inst, Reg::V(reg + ch as u8), v, guard);
+                            }
+                            return Ok(());
+                        }
                         call_sample(self, "textureGather.f32", 73, &args, &mut gathered)
                     }
                 }

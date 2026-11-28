@@ -1341,6 +1341,43 @@ fn a_branch_that_writes_lds_two_different_values_keeps_64_lanes() {
     assert_eq!(flag_wave(&flag_program(Some(2))), Some(64));
 }
 
+/// On 64-lane AMD hosts, a console wave64 compute shader writing UAVs with a
+/// group larger than 32 threads declares `WaveSize(64)` so the driver cannot
+/// split it into two 32-lane waves and break cross-half UAV ordering
+/// (`Marvisak/VIctory#3766`).
+#[test]
+fn wave64_uav_compute_requests_wave64_on_64_lane_hosts() {
+    let words = [
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    let wave_on = |threads: u32, host_wave: u32| -> Option<u32> {
+        let native = native_of(&words, true, threads);
+        let p = crate::spill::build(&native).expect("build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        lower::TEST_HOST_WAVE.set(was);
+        lowered.expect("lower").wave_size
+    };
+    assert_eq!(wave_on(64, 64), Some(64));
+    assert_eq!(wave_on(64, 32), None);
+    assert_eq!(wave_on(32, 64), None);
+}
+
 #[test]
 fn both_host_waves_observe_the_lds_flag_after_the_join() {
     use windows::Win32::Graphics::Direct3D12::{

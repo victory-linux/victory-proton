@@ -1361,21 +1361,30 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
+/// Integer format bits in the stride table (`victory_shader::emit::VIEW_INTEGER`):
+/// typed integer buffer views, plus stencil-plane Texture2D/2DArray SRVs whose
+/// gathers return unsigned integer texels (`fxceless/victory-fork#1519`).
 fn view_kind(view: &View) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     match view_elements(view) {
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        None => {
+            let format = match view {
+                View::Shader(_, Some(d)) if matches!(d[1], 4 | 5) => d[0],
+                View::Placed(false, resource, d) if resource[0] == 3 && matches!(d[1], 4 | 5) => d[0],
+                _ => 0,
+            };
+            if matches!(crate::resource::pc_format(format), 22 | 47) { VIEW_INTEGER } else { 0 }
+        }
         _ => 0,
     }
 }
 
 /// The table by slot's dword for a slot showing `view`: its stride with its
-/// format kind, 0 for none or not a buffer view.
+/// format kind (buffer stride and/or integer bits; 0 otherwise).
 fn slot_word(view: &View) -> u32 {
-    view_stride(view).map_or(0, |stride| stride | view_kind(view))
+    view_stride(view).unwrap_or(0) | view_kind(view)
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -5912,6 +5921,11 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
         assert_eq!(slot_word(&uav(57, 0, 0)), 2 | VIEW_INTEGER, "R16_UINT");
         assert_eq!(slot_word(&View::Constant(0, 256)), 0, "constant buffer");
+        let stencil_srv = View::Shader(0, Some([47, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(view_kind(&stencil_srv), VIEW_INTEGER, "X24_TYPELESS_G8_UINT SRV");
+        assert_eq!(slot_word(&stencil_srv), VIEW_INTEGER, "stencil SRV carries VIEW_INTEGER");
+        let color_srv = View::Shader(0, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(slot_word(&color_srv), 0, "R8G8B8A8_UNORM SRV");
     }
 
     /// With `VICTORY_RAW_TYPED_LOADS` the dynamic slots tables are copied
