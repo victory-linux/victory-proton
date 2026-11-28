@@ -382,7 +382,7 @@ pub(crate) struct HostPipeline {
     /// Lays premultiplied colour over an RGBA8 target (blend ONE,
     /// INV_SRC_ALPHA, add): a title's UI layer put over its finished frame
     /// (frame generation's HUD-less colour is the target before it).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg_attr(not(feature = "framegen"), allow(dead_code))]
     pub(crate) over: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,

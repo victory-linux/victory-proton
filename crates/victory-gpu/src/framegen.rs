@@ -1,5 +1,5 @@
 //! AMD FidelityFX frame generation for frames the title upscales
-//! (diagnostics, `VICTORY_FIDELITYFX_FRAMEGEN=1` beside
+//! (`VICTORY_FIDELITYFX_FRAMEGEN=1` beside
 //! `VICTORY_FIDELITYFX_DIR`). The title asks for no frame generation; the
 //! inputs are its upscale's: at each host upscale (`external::record`
 //! through the HLE FidelityFX module) the depth and motion vectors and the
@@ -216,6 +216,7 @@ impl PacingTuning {
 /// Whether the proxy's threads wait on fence events instead of spinning
 /// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured; A/B-able).
 fn fence_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FG_FENCE_WAIT") {
         return on;
     }
@@ -614,6 +615,7 @@ fn take_ui_layer(size: [u32; 2]) -> Option<ID3D12Resource> {
 /// The UI layer copy the next present will take ([`take_ui_layer`]), and
 /// the state it is in between lists: for the panel, drawn onto it so the
 /// layer does not cover it.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn ui_layer_ahead(size: [u32; 2]) -> Option<(ID3D12Resource, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES)> {
     let kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
     let k = kept.as_ref()?;
@@ -973,6 +975,7 @@ impl Presentation {
         }
         // `VICTORY_AB=<s>,VICTORY_FIDELITYFX_FRAMEGEN`: generation off in
         // the A phases (the proxy still presents), for its cost in one run.
+        #[cfg(feature = "diagnostics")]
         if crate::ab::pick("VICTORY_FIDELITYFX_FRAMEGEN") == Some(false) {
             let _ = take_inputs();
             self.disable(chain);

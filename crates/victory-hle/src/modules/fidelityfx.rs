@@ -13,10 +13,10 @@
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
-//! effects the title asks for (frame generation) are refused. A diagnostics
-//! build generates frames itself from the upscale's depth and motion
-//! vectors with `VICTORY_FIDELITYFX_FRAMEGEN=1` (`victory_gpu::external::
-//! frame_generation_inputs`).
+//! effects the title asks for (frame generation) are refused. With the
+//! `framegen` feature, it generates frames itself from the upscale's depth
+//! and motion vectors with `VICTORY_FIDELITYFX_FRAMEGEN=1`
+//! (`victory_gpu::external::frame_generation_inputs`).
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -173,7 +173,7 @@ pub fn use_host_dir(dir: Option<&Path>) {
             tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
             let _ = HOST.set(host);
             victory_gpu::external::enable_host_fidelityfx();
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
                 && matches!(mode.as_str(), "1" | "4")
             {
@@ -366,21 +366,20 @@ extern "C" fn ffxCreateContext(
         "FidelityFX: upscaler context on the host"
     );
     // SAFETY: a successful create wrote the context.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     context_flags(|f| f.insert(unsafe { *context } as usize, upscale.flags));
     OK
 }
 
-/// The creation flags of each upscaler context, for frame generation's
-/// (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// The creation flags of each upscaler context, for frame generation.
+#[cfg(feature = "framegen")]
 fn context_flags<R>(f: impl FnOnce(&mut std::collections::HashMap<usize, u32>) -> R) -> R {
     static FLAGS: std::sync::Mutex<Option<std::collections::HashMap<usize, u32>>> = std::sync::Mutex::new(None);
     f(FLAGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     if !context.is_null() {
         // SAFETY: the title passes its context slot.
         context_flags(|f| f.remove(&(unsafe { *context } as usize)));
@@ -445,7 +444,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // the upscaling never ran (a black screen).
     let run = move |list: *const Object| -> u32 {
         // Depth and motion as the title names them, for frame generation.
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "framegen")]
         let title = dispatch;
         // Alive for the call (the list holds them too).
         let mut textures = Vec::new();
@@ -485,8 +484,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             unsafe { (host.dispatch)(context, &raw mut dispatch.header) }
         })
         .unwrap_or(PARAMETER);
-        #[cfg(feature = "diagnostics")]
-        if code == OK && !context.is_null() {
+        #[cfg(feature = "framegen")]
+        if code == OK && !context.is_null() && victory_gpu::external::frame_generation_enabled() {
             // SAFETY: the title passes its context slot.
             let flags = context_flags(|f| f.get(&(unsafe { *context } as usize)).copied()).unwrap_or(0);
             let (depth, motion) = (title.resources[1], title.resources[2]);
@@ -513,7 +512,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 /// `ffxDispatchDescUpscale`: jitter, motion-vector scale, render size,
 /// output size, sharpening, sharpness, frame time, pre-exposure, reset,
 /// camera, flags) and its context's creation `flags`.
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "framegen")]
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
     let f = |i: usize| f32::from_bits(d.rest[i]);
     victory_gpu::external::FrameInputs {
@@ -603,7 +602,7 @@ mod tests {
 
     /// Frame generation reads the upscale's constants from their places in
     /// the description.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     #[test]
     fn frame_generation_reads_the_upscales_constants() {
         let mut rest = [0u32; 18];

@@ -53,8 +53,10 @@ windows-core = { workspace = true, optional = true }
 tempfile.workspace = true
 
 [features]
+# AMD FidelityFX Frame Generation (`VICTORY_FIDELITYFX_FRAMEGEN=1`).
+framegen = ["victory-gpu/framegen"]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core"]
+diagnostics = ["framegen", "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core"]
 
 [lints]
 workspace = true

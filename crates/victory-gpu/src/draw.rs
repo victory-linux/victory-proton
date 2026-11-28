@@ -3408,15 +3408,10 @@ impl State {
         }
     }
 
-    /// What a draw or dispatch runs, for the device-removed report
-    /// (diagnostics): the pipeline, then per stage the user data it gets
-    /// (with the view at that heap index, if one is), the host addresses
-    /// of its root views and the views its tables name.
-    #[cfg(feature = "diagnostics")]
     /// Frame generation: at a full-screen draw that lays the UI layer over
     /// the frame ([`crate::pipeline::host::HostPipeline::over`]), the target
     /// as it is before it ([`crate::framegen::keep_before_ui`]).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     fn keep_frame_before_ui(&self, list: &HostList) {
         const COPY_SOURCE: u32 = 0x800;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -3437,7 +3432,7 @@ impl State {
     /// Frame generation: the UI layer that draw lays over the frame goes to
     /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
     /// true if the draw is to be left out.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
         const SHADER_READ: u32 = 0x40 | 0x80;
         if !crate::framegen::enabled() || self.targets.len() != 1 {
@@ -3494,6 +3489,10 @@ impl State {
         tracing::info!(frame, at, kind, reads = ?self.reads(false), "traced shader");
     }
 
+    /// What a draw or dispatch runs, for the device-removed report
+    /// (diagnostics): the pipeline, then per stage the user data it gets
+    /// (with the view at that heap index, if one is), the host addresses
+    /// of its root views and the views its tables name.
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
@@ -4282,7 +4281,7 @@ impl State {
         out
     }
 
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     fn record_framegen_camera(&self, list: &HostList) {
         if !crate::framegen::ml_enabled() {
             return;
@@ -4312,7 +4311,7 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "framegen")]
         if vertices == 3 && instances == 1 {
             self.keep_frame_before_ui(list);
             if self.ui_layer_to_proxy(list) {
@@ -4333,7 +4332,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }

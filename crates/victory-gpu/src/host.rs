@@ -2628,19 +2628,21 @@ fn late_exact() -> bool {
 /// submission settles the flights all the same, for the sweep that lets
 /// idle host objects go (it needs nothing in the air).
 /// Frame generation's presents sent ahead as others are: under Wine
-/// unless `VICTORY_FG_SENT_AHEAD=0` (`=1` elsewhere), or as an A/B switch;
-/// diagnostics.
-#[cfg(feature = "diagnostics")]
+/// unless `VICTORY_FG_SENT_AHEAD=0` (`=1` elsewhere), or as an A/B switch.
+#[cfg(feature = "framegen")]
 fn framegen_sent_ahead() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    crate::ab::pick("VICTORY_FG_SENT_AHEAD")
-        .unwrap_or_else(|| {
-            *ON.get_or_init(|| match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
-                Ok("0") => false,
-                Ok("1") => true,
-                _ => crate::shadow::on_wine(),
-            })
-        })
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("VICTORY_FG_SENT_AHEAD").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => crate::shadow::on_wine(),
+        }
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FG_SENT_AHEAD") {
+        return on;
+    }
+    *ON
 }
 
 pub(crate) fn late_free_present() -> bool {
@@ -6763,7 +6765,7 @@ impl HostList {
 
     /// As [`HostList::settle`], returning the barrier to record instead of
     /// recording it (frame generation batches its own).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     pub(crate) fn move_texture(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
@@ -9356,7 +9358,7 @@ struct Presenter {
     panel: panel::Panel,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "framegen")]
     framegen: Option<crate::framegen::Presentation>,
 }
 
@@ -9759,9 +9761,9 @@ impl Meter {
         // 2026-11-27): with frame generation's frames, where it runs. The
         // log's line has the real rate and the draws, as before.
         static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "framegen")]
         let shown_now = crate::framegen::shown_total();
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(not(feature = "framegen"))]
         let shown_now = 0u64;
         let shown = shown_now.saturating_sub(SHOWN.swap(shown_now, Ordering::Relaxed)) as f64;
         let rate = if shown > 0.0 { shown / (ms * frames / 1000.0) } else { fps };
@@ -9876,7 +9878,7 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
             }
@@ -9940,7 +9942,7 @@ impl Host {
             // frame in a 9-minute A/B walk (2026-11-26, 4.5 minutes of it
             // sent ahead, without that crash). `VICTORY_FG_SENT_AHEAD=0`:
             // the one list again (or in `VICTORY_AB`).
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             let read_now = read_now || (p.framegen.is_some() && !framegen_sent_ahead());
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
@@ -10065,7 +10067,7 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             // Frame generation's HUD-less colour: the frame before the panel.
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             if let Some(fg) = &mut p.framegen {
                 fg.keep_hudless(&self.device, copy, &back, [width, height]);
             }
@@ -10093,12 +10095,12 @@ impl Host {
             }
             // Frame generation reads the last submitted upscale's depth and
             // motion in this list, before the present inserts its frames.
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             let generated = match &mut p.framegen {
                 Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
                 None => false,
             };
-            #[cfg(not(feature = "diagnostics"))]
+            #[cfg(not(feature = "framegen"))]
             let generated = false;
             copy.close();
             let flown = match slot {
@@ -10127,11 +10129,11 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // The proxy paces generated frames against the display.
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             if let Some(fg) = &mut p.framegen {
                 fg.count_shown(&p.swap_chain);
             }
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {
                     fg.presented(&p.swap_chain, frame);
@@ -10182,7 +10184,7 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "framegen")]
             let (swap_chain, framegen) = match crate::framegen::enabled()
                 .then(|| crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc))
                 .flatten()
@@ -10195,7 +10197,7 @@ impl Host {
                     None,
                 ),
             };
-            #[cfg(not(feature = "diagnostics"))]
+            #[cfg(not(feature = "framegen"))]
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
@@ -10215,7 +10217,7 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "framegen")]
                 framegen,
             })
         }
