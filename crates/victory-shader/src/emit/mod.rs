@@ -157,6 +157,26 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// The iteration count after which a loop that walks a ray-tracing
+/// structure is left (`lower.rs` `walks`), unless `VICTORY_SHADER_LOOP_LIMIT`
+/// sets every limit: `VICTORY_WALK_LIMIT` (diagnostics builds), else
+/// [`DEFAULT_WALK_LIMIT`]. Part of the translation.
+pub const DEFAULT_WALK_LIMIT: u32 = 1 << 10;
+
+pub fn walk_limit() -> u32 {
+    static LIMIT: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        let asked = cfg!(feature = "diagnostics")
+            .then(|| {
+                std::env::var("VICTORY_WALK_LIMIT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            })
+            .flatten();
+        asked.filter(|&n| n > 0).unwrap_or(DEFAULT_WALK_LIMIT)
+    });
+    *LIMIT
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -319,6 +339,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
+    out.extend_from_slice(&walk_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out

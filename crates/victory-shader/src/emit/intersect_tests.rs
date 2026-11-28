@@ -625,6 +625,16 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn the_64_bit_node_test_over_a_page_boundary_matches_the_reference_on_the_card() {
+    // Node 0 (a 128-byte 32-bit box node) starts at 0xFFC0 so its second half
+    // crosses into the next 64 KiB page (`bvh_second_half`'s `look` branch),
+    // while the other nodes stay in one page (`same`).
+    let base = 0x12_3456_FFC0 - u64::from(NODES);
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with
