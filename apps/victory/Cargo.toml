@@ -30,9 +30,12 @@ tracing.workspace = true
 tempfile.workspace = true
 
 [features]
+# AMD FidelityFX Frame Generation (`VICTORY_FIDELITYFX_FRAMEGEN=1`).
+framegen = ["victory-hle/framegen"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
+    "framegen",
     "victory-core/diagnostics",
     "victory-hle/diagnostics",
     "victory-loader/diagnostics",

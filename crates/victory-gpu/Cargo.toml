@@ -24,8 +24,10 @@ blake3.workspace = true
 tempfile.workspace = true
 
 [features]
+# AMD FidelityFX Frame Generation (`VICTORY_FIDELITYFX_FRAMEGEN=1`).
+framegen = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["framegen"]
 
 [lints]
 workspace = true
