@@ -3252,6 +3252,27 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // A stage of the structure builder reads what the stage before it
+        // stored (header offsets, scratch counters); without a UAV barrier the
+        // host GPU may overlap stages and read stale compacted sizes.
+        static AFTER_BUILDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        let key = std::ptr::from_ref(list) as usize;
+        let follows = AFTER_BUILDER.load(Ordering::Relaxed) == key;
+        if builder_barrier() && (builder || follows) {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            // SAFETY: an open list; a barrier that names no resource.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            AFTER_BUILDER.store(if builder { key } else { 0 }, Ordering::Relaxed);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -5525,4 +5546,13 @@ mod aliased_recheck_tests {
         assert_eq!(next_look(last, false), Some(ALIASED_RECHECK));
         assert_eq!(next_look(last, true), Some(ALIASED_RECHECK));
     }
+}
+
+/// Whether the structure builder's dispatches are kept apart by a UAV barrier
+/// (`VICTORY_BVH_BARRIER=0`: not). Prevents compacted-size queries from reading
+/// a structure's header before the build stage stores its node count.
+fn builder_barrier() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0"));
+    *ON
 }

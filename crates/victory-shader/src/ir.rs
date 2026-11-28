@@ -126,10 +126,76 @@ impl Inst {
     }
 }
 
+/// The console's program that clones a ray-tracing structure, with a bound
+/// on what it copies; `None` for any other program.
+///
+/// It copies `(total + 1) * 64` bytes from the source to the target, `total`
+/// being the dword at byte 4 of the source. If a corrupt header leaves a huge
+/// count (>= 2^20 nodes = 64 MiB), the count is zeroed before lanes are picked
+/// so such a clone copies nothing instead of overrunning neighboring structures.
+fn bound_clone(code: &[u8]) -> Option<Vec<u8>> {
+    const COUNT: [u32; 3] = [0x8F1A_8618, 0x811A_C01A, 0x7DA8_021A];
+    const NOP: u32 = 0xBF80_0000;
+    const BRANCH: u32 = 0xBF82_0000;
+    const BOUND: [u32; 2] = [0x901B_9418, 0x851A_1A80];
+    let word = |i: usize| code.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let at = (0..code.len() / 4).find(|&i| (0..3).all(|k| word(i + k) == Some(COUNT[k])))?;
+    if (12..=14).any(|k| word(at + k) != Some(NOP)) || !code.len().is_multiple_of(4) {
+        return None;
+    }
+    let branch = |from: usize, to: usize| BRANCH | u32::from((to as i64 - from as i64 - 1) as i16 as u16);
+    let end = code.len() / 4;
+    let mut words: Vec<u32> = (0..end).map(|i| word(i).unwrap_or(NOP)).collect();
+    words[at] = branch(at, end);
+    words[at + 1] = NOP;
+    words.extend([COUNT[0], COUNT[1], BOUND[0], BOUND[1]]);
+    words.push(branch(end + 4, at + 2));
+    Some(words.iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::bound_clone;
+
+    fn program() -> Vec<u8> {
+        let mut w = vec![0xBE82_0300u32; 4];
+        w.extend([0x8F1A_8618, 0x811A_C01A, 0x7DA8_021A, 0xBF88_0015]);
+        w.extend([0xBF80_0000; 8]);
+        w.extend([0xBF80_0000; 3]);
+        w.extend([0xBF81_0000]);
+        w.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn words(b: &[u8]) -> Vec<u32> {
+        b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    #[test]
+    fn the_count_is_computed_after_the_end_and_bounded_before_the_lanes_are_picked() {
+        let out = words(&bound_clone(&program()).expect("the clone's count"));
+        let (at, end) = (4, 20);
+        assert_eq!(out[at], 0xBF82_0000 | (end - at - 1) as u32);
+        assert_eq!(out[at + 1], 0xBF80_0000);
+        assert_eq!(&out[end..end + 4], &[0x8F1A_8618, 0x811A_C01A, 0x901B_9418, 0x851A_1A80]);
+        assert_eq!(out[end + 4], 0xBF82_0000 | u32::from(((at + 2) as i64 - (end + 4) as i64 - 1) as i16 as u16));
+        assert_eq!(out[at + 2], 0x7DA8_021A);
+        assert_eq!(out.len(), end + 5);
+    }
+
+    #[test]
+    fn another_program_is_left_alone() {
+        let mut p = program();
+        p[16] ^= 1;
+        assert!(bound_clone(&p).is_none());
+    }
+}
+
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    let bounded = bound_clone(code);
+    let code = bounded.as_deref().unwrap_or(code);
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
