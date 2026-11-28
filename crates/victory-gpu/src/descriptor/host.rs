@@ -2787,6 +2787,14 @@ impl HostHeap {
     /// caller's to make null when it has let go of its own slot's lock
     /// ([`HostHeap::unmake_stale`]).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<(u32, u64)> {
+        self.note_buffer_inner(index, view, seen, true)
+    }
+
+    /// [`HostHeap::note_buffer`]; `record_change` false: the slot is not put
+    /// back in [`HostHeap::buffer_changes`] (the heap pass, which mirrored it
+    /// itself). Nor is a slot a draw read through a table lately and
+    /// `seen` now: that draw makes it. (maren-halv/VIctory-Fast `7da8eb5`.)
+    fn note_buffer_inner(&self, index: u32, view: Option<&View>, seen: bool, record_change: bool) -> Vec<(u32, u64)> {
         if self.sampler {
             return Vec::new();
         }
@@ -2881,7 +2889,7 @@ impl HostHeap {
         } else {
             self.buffers.remove(index)
         };
-        if was {
+        if was && record_change && !(seen && self.copied_tabled(index, crate::frame::current())) {
             self.changed.put(index);
         }
         stale
@@ -3421,6 +3429,17 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, true)
+    }
+
+    /// [`HostHeap::mirror`] for a draw, by the heap pass (`draw::heap_buffer_pass`):
+    /// what it mirrors is not queued for its next round again.
+    /// (maren-halv/VIctory-Fast `7da8eb5`.)
+    pub(crate) fn mirror_heap_pass(&self, index: u32, handle: u64) -> Option<View> {
+        self.mirror_inner(index, handle, true, false)
+    }
+
+    fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, record_change: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3460,10 +3479,10 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
-                let _ = self.note_buffer(index, None, false);
+                let _ = self.note_buffer_inner(index, None, false, record_change);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+                let _ = self.note_buffer_inner(index, None, false, record_change);
             }
             return None;
         };
@@ -3472,7 +3491,7 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer(index, Some(&view), for_draw);
+            let stale = self.note_buffer_inner(index, Some(&view), for_draw, record_change);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -6635,6 +6654,64 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    /// `mirror_heap_pass` does not put a buffer slot back into `buffer_changes`
+    /// (neither on mirror nor when a stale slot clears), and `mirror(..., true)`
+    /// skips requeuing a slot recently read through a draw table (`copied_tabled`).
+    #[test]
+    fn mirror_heap_pass_and_tabled_draws_skip_buffer_change_requeue() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let mut desc = [0u32; 16];
+        desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        desc[7] = 16; // StructureByteStride
+        let buf = |at: u64| {
+            let mut d = desc;
+            (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(false, [1, 0, 0, 0, 256, 0, 1, 1, 0, 1, 0, 0, 0, 0], d)
+        };
+        assert_eq!(view_stride(&buf(0x7fec_0000_0000)), Some(16));
+
+        let mut rec1 = [0u32; 4];
+        let h1 = rec1.as_mut_ptr() as u64;
+        crate::descriptor::record(h1, buf(0x7fec_0000_0000));
+        // Initial title write (`for_draw = false`) queues slot 1 once.
+        assert!(heap.mirror(1, h1, false).is_some());
+        assert_eq!(heap.buffer_changes(), [1]);
+        assert_eq!(heap.buffer_slots(), [1]);
+        // Heap pass mirrors slot 1 without requeuing it for the next pass.
+        assert!(heap.mirror_heap_pass(1, h1).is_some());
+        assert!(heap.made(1));
+        assert!(heap.buffer_changes().is_empty());
+        // Clearing slot 1 during heap pass removes it from `buffers` without requeuing.
+        rec1.fill(0);
+        assert!(heap.mirror_heap_pass(1, rec1.as_ptr() as u64).is_none());
+        assert!(heap.buffer_slots().is_empty());
+        assert!(heap.buffer_changes().is_empty());
+
+        // A slot read through a table recently (`copied_tabled`): `mirror(..., true)`
+        // does not queue it into `buffer_changes`, while an untabled slot does.
+        let mut rec2 = [0u32; 4];
+        let h2 = rec2.as_mut_ptr() as u64;
+        crate::descriptor::record(h2, buf(0x7fec_0000_1000));
+        heap.slot_tabled(2);
+        assert!(heap.copied_tabled(2, crate::frame::current()));
+        assert!(heap.mirror(2, h2, true).is_some());
+        assert!(heap.buffer_slots().contains(&2));
+        assert!(heap.buffer_changes().is_empty(), "tabled draw mirror should not requeue");
+
+        let mut rec3 = [0u32; 4];
+        let h3 = rec3.as_mut_ptr() as u64;
+        crate::descriptor::record(h3, buf(0x7fec_0000_2000));
+        assert!(heap.mirror(3, h3, true).is_some());
+        assert_eq!(heap.buffer_changes(), [3]);
+
+        // A fresh title write (`seen = false`) to a tabled slot still records the change.
+        crate::descriptor::record(h2, buf(0x7fec_0000_3000));
+        assert!(heap.mirror(2, h2, false).is_some());
+        assert_eq!(heap.buffer_changes(), [2]);
     }
 
     /// Run with and without VICTORY_RECLAIM_DYNAMIC=1 in separate processes.
